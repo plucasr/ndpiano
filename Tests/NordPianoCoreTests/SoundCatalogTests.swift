@@ -216,4 +216,32 @@ extension SoundCatalogTests {
         XCTAssertEqual(entry.name, "Mini Lead")
         XCTAssertTrue(FileManager.default.fileExists(atPath: entry.path))
     }
+
+    /// A .synth file identifies by its JSON "name", classifies as synth.
+    func testSynthIdentityAndCategory() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("a1-brass-\(UUID().uuidString).synth")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try #"{"name":"A1 Brass","sample":{"hash":2863311530,"name":"A1 Brass"}}"#
+            .write(to: url, atomically: true, encoding: .utf8)
+        let id = SoundCatalog.identity(of: url)
+        XCTAssertEqual(id?.name, "A1 Brass")
+        XCTAssertEqual(SoundClassifier.category(ext: "synth", name: "A1 Brass"), .synth)
+    }
+
+    /// A .synth file imports into the managed library as a synth entry.
+    func testSynthImport() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("src/A1 Brass.synth")
+        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try #"{"name":"A1 Brass","sample":{"name":"A1 Brass"},"fx":{"filterOn":true}}"#
+            .write(to: source, atomically: true, encoding: .utf8)
+        var catalog = SoundCatalog()
+        let entry = try catalog.importFile(at: source, libraryRoot: root.appendingPathComponent("Library"))
+        XCTAssertEqual(entry.category, .synth)
+        XCTAssertEqual(entry.name, "A1 Brass")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entry.path))
+    }
 }

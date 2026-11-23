@@ -190,6 +190,8 @@ public enum SoundClassifier {
     public static func category(ext: String, name: String, sourceFolder: String = "") -> SoundCategory {
         if ext == "npno" { return .piano }
         if ext == "moog" { return .moog }
+        if ext == "organ" { return .organ } // tonewheel organ patch
+        if ext == "synth" { return .synth }
         let folder = sourceFolder.lowercased()
         if folder.contains("synth") { return .synth }
         if folder.contains("organ") { return .organ }
@@ -280,7 +282,7 @@ public struct SoundCatalog: Codable {
                                     copy: Bool = true,
                                     libraryRoot: URL = defaultLibraryRoot) throws -> CatalogEntry {
         let ext = source.pathExtension.lowercased()
-        guard ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "moog"].contains(ext) else {
+        guard ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "moog", "synth", "organ"].contains(ext) else {
             throw CatalogError.unsupportedType(ext)
         }
         // SFZ programs reference their samples by relative path — copying just
@@ -295,7 +297,8 @@ public struct SoundCatalog: Codable {
                                         sourceFolder: source.deletingLastPathComponent().lastPathComponent)
         let heuristic: String? = switch resolvedCategory {
         case .piano: SoundClassifier.pianoSubcategory(name: name)?.rawValue
-        case .organ: SoundClassifier.organSubcategory(name: name)?.rawValue
+        case .organ: ext == "organ" ? OrganSubcategory.hammond.rawValue
+            : SoundClassifier.organSubcategory(name: name)?.rawValue
         case .synth: SoundClassifier.synthSubcategory(name: name)?.rawValue
         case .orchestral: SoundClassifier.orchestralSubcategory(name: name)?.rawValue
         case .moog, .other: nil
@@ -356,6 +359,20 @@ public struct SoundCatalog: Codable {
             guard let data = try? Data(contentsOf: url),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["patch"] is [String: Any] || obj["cutoffHz"] != nil else { return nil }
+            return ((obj["name"] as? String) ?? fallback, "")
+        }
+        if ext == "organ" {
+            // JSON tonewheel patch: wrapped {name, patch} or a bare patch.
+            guard let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["patch"] is [String: Any] || obj["drawbars"] != nil else { return nil }
+            return ((obj["name"] as? String) ?? fallback, "")
+        }
+        if ext == "synth" {
+            // JSON synth configuration: a sample reference plus FX state.
+            guard let data = try? Data(contentsOf: url),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["sample"] is [String: Any] else { return nil }
             return ((obj["name"] as? String) ?? fallback, "")
         }
         if ext == "sfz" {

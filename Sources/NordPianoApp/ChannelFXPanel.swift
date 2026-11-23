@@ -1,8 +1,10 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import NordPianoCore
 import NordPianoEngine
 import NordMoog
+import NordTonewheel
 
 private extension Array {
     subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
@@ -13,10 +15,12 @@ private extension Array {
 /// Mirrors the global FX strip's language (knobs + vertical pill toggles).
 struct ChannelFXPanel: View {
     @EnvironmentObject private var model: PlayerModel
+    /// Organ drawbar page: 0 upper, 1 lower, 2 pedal.
+    @State private var drawbarPage = 0
     let channel: PlayerModel.ChannelState
 
     private var fx: PianoPlayer.LayerFX {
-        model.layerFX[channel.entry.url] ?? PianoPlayer.LayerFX()
+        channel.entry.flatMap { model.layerFX[$0.url] } ?? PianoPlayer.LayerFX()
     }
 
     private func update(_ mutate: (inout PianoPlayer.LayerFX) -> Void) {
@@ -32,6 +36,13 @@ struct ChannelFXPanel: View {
 
             let gateCCs = model.drawbarCCs(for: channel)
             if !gateCCs.isEmpty { drawbarRow(count: gateCCs.count) }
+            let switches = model.keyswitches(for: channel)
+            if !switches.isEmpty { keyswitchRow(switches) }
+            if isOrgan {
+                organDrawbarRow
+                HStack(alignment: .center, spacing: 14) { organControlsRow }
+                    .fixedSize()
+            }
 
             // Fixed rows: tone (EQ…CHORUS), inserts (FILTER…REVERB), playing
             // (keyboard zone, pitch); synth channels add the voice/filter/amp
@@ -53,12 +64,13 @@ struct ChannelFXPanel: View {
             .fixedSize()
         }
         .padding(18)
+        .knobStepperHost()
     }
 
     /// Full-width channel level slider: the mixer's fader is small, so this
     /// gives precision — a squared taper stretches the travel at low volumes.
     private var levelSlider: some View {
-        let gain = Double(model.gains[channel.entry.url] ?? model.defaultGain(for: channel.entry.url))
+        let gain = channel.entry.map { Double(model.gains[$0.url] ?? model.defaultGain(for: $0.url)) } ?? 0
         // Position 0…1 ↔ gain 0…1.5 with a squared curve: half travel = 0.375.
         let position = sqrt(min(1, max(0, gain / 1.5)))
         return VStack(alignment: .leading, spacing: 4) {
@@ -110,17 +122,218 @@ struct ChannelFXPanel: View {
         .fixedSize()
     }
 
+    private var isSoundFont: Bool {
+        channel.entry?.url.pathExtension.lowercased() == "sf2"
+    }
+
+    /// SFZ key-switch picker (HamOrg: percussion type). Playing the switch
+    /// keys on the keyboard (HamOrg: E7–A#7) also changes it.
+    private func keyswitchRow(_ switches: [SfzKeyswitch]) -> some View {
+        let isPercussion = switches.contains { $0.label.lowercased().contains("perc") }
+        let active = model.activeKeyswitch(for: channel)
+        return HStack(spacing: 8) {
+            Text(isPercussion ? "PERCUSSION" : "ARTICULATION")
+                .font(NordFont.font(9, weight: .semibold))
+                .foregroundStyle(NordColor.red)
+            chipMenu(switches.map { $0.label.uppercased() },
+                     selected: switches.firstIndex { $0.key == active } ?? -1) { i in
+                update { $0.keyswitch = switches[i].key }
+            }
+            Text("or keys \(SynthCurves.noteName(switches.first!.key))–\(SynthCurves.noteName(switches.last!.key))")
+                .font(NordFont.font(7, weight: .medium))
+                .foregroundStyle(NordColor.subtext)
+        }
+    }
+
     private var isSynth: Bool {
-        model.catalogEntry(for: channel.entry.url)?.category == .synth
+        channel.entry.flatMap { model.catalogEntry(for: $0.url) }?.category == .synth
     }
 
     // MARK: - Moog panel (Phase 4)
 
     private var isMoog: Bool {
-        model.catalogEntry(for: channel.entry.url)?.category == .moog
+        channel.entry.flatMap { model.catalogEntry(for: $0.url) }?.category == .moog
     }
 
     private var patch: MoogPatch { model.moogPatch(for: channel) }
+
+    // MARK: - Tonewheel organ panel
+
+    private var isOrgan: Bool {
+        channel.entry?.url.pathExtension.lowercased() == "organ"
+    }
+
+    private var organ: OrganPatch { model.organPatch(for: channel) }
+
+    private func updateOrgan(_ mutate: (inout OrganPatch) -> Void) {
+        var p = organ
+        mutate(&p)
+        model.setOrganPatch(p, for: channel)
+    }
+
+    /// Drawbars for the selected manual (UPPER / LOWER / PEDAL tabs, B3
+    /// colors) beside the keyboard-split controls.
+    private var organDrawbarRow: some View {
+        HStack(alignment: .top, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("DRAWBARS")
+                        .font(NordFont.font(9, weight: .semibold))
+                        .foregroundStyle(NordColor.red)
+                    drawbarPageChip("UPPER", page: 0, active: true)
+                    drawbarPageChip("LOWER", page: 1, active: organ.splitOn)
+                    drawbarPageChip("PEDAL", page: 2, active: organ.pedalsOn)
+                    Text(drawbarPage == 0 ? organ.registration
+                         : drawbarPage == 1 ? organ.lowerRegistration : organ.pedalRegistration)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(NordColor.text)
+                    if drawbarPage == 0 && organ.percussionOn {
+                        Text("1′ → PERC")
+                            .font(NordFont.font(7, weight: .medium))
+                            .foregroundStyle(NordColor.subtext)
+                            .help("As on a B3, the 1′ drawbar is silent while percussion is on")
+                    }
+                }
+                HStack(alignment: .top, spacing: 6) {
+                    if drawbarPage == 2 {
+                        // Pedals: 16′ (brown) and 8′ (white).
+                        ForEach(0..<2, id: \.self) { i in
+                            DrawbarView(value: Binding(
+                                get: { organ.pedalDrawbars.indices.contains(i) ? organ.pedalDrawbars[i] : 0 },
+                                set: { v in updateOrgan { $0.pedalDrawbars[i] = v } }
+                            ), footage: i == 0 ? "16′" : "8′",
+                               handle: DrawbarView.handle(for: i == 0 ? 0 : 2).color)
+                        }
+                    } else {
+                        ForEach(0..<9, id: \.self) { i in
+                            let look = DrawbarView.handle(for: i)
+                            let lower = drawbarPage == 1
+                            DrawbarView(value: Binding(
+                                get: {
+                                    let bars = lower ? organ.lowerDrawbars : organ.drawbars
+                                    return bars.indices.contains(i) ? bars[i] : 0
+                                },
+                                set: { v in updateOrgan { lower ? ($0.lowerDrawbars[i] = v) : ($0.drawbars[i] = v) } }
+                            ), footage: DrawbarView.footages[i], handle: look.color, outlined: look.outlined)
+                            .opacity(!lower && organ.percussionOn && i == 8 ? 0.45 : 1)
+                        }
+                    }
+                }
+                .opacity(drawbarPage == 1 && !organ.splitOn || drawbarPage == 2 && !organ.pedalsOn ? 0.45 : 1)
+            }
+            .effectDivider()
+
+            // Keyboard split: lower manual below SPLIT, pedals below PEDAL.
+            VStack(alignment: .leading, spacing: 10) {
+                Text("KEYBOARD SPLIT")
+                    .font(NordFont.font(9, weight: .semibold))
+                    .foregroundStyle(NordColor.red)
+                HStack(alignment: .center, spacing: 14) {
+                    splitControl(caption: "LOWER", isOn: Binding(
+                        get: { organ.splitOn }, set: { v in updateOrgan { $0.splitOn = v }; if v { drawbarPage = 1 } }
+                    ), key: Binding(
+                        get: { Double(organ.splitKey) },
+                        set: { v in updateOrgan { $0.splitKey = Int(v.rounded()) } }
+                    ))
+                    splitControl(caption: "PEDAL", isOn: Binding(
+                        get: { organ.pedalsOn }, set: { v in updateOrgan { $0.pedalsOn = v }; if v { drawbarPage = 2 } }
+                    ), key: Binding(
+                        get: { Double(organ.pedalSplitKey) },
+                        set: { v in updateOrgan { $0.pedalSplitKey = Int(v.rounded()) } }
+                    ))
+                }
+                caption("KEYS BELOW THE SPLIT PLAY THAT MANUAL")
+            }
+        }
+        .fixedSize()
+    }
+
+    private func drawbarPageChip(_ title: String, page: Int, active: Bool) -> some View {
+        Button { drawbarPage = page } label: {
+            Text(title)
+                .font(NordFont.font(8, weight: .semibold))
+                .foregroundStyle(drawbarPage == page ? .white : (active ? NordColor.text : NordColor.subtext))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 4)
+                    .fill(drawbarPage == page ? NordColor.red : NordColor.card))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(NordColor.red.opacity(0.5), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help(active || page == 0 ? "Edit the \(title.lowercased()) drawbars"
+              : "Edit the \(title.lowercased()) drawbars (turn its split on to hear them)")
+    }
+
+    /// One split: on/off pill + the split key (keys below it).
+    private func splitControl(caption text: String, isOn: Binding<Bool>, key: Binding<Double>) -> some View {
+        HStack(spacing: 8) {
+            panelKnob(value: key, caption: text, range: 21...108, step: 1) { SynthCurves.noteName(Int($0)) }
+                .disabled(!isOn.wrappedValue)
+                .opacity(isOn.wrappedValue ? 1 : 0.4)
+            Toggle("", isOn: isOn)
+                .toggleStyle(VerticalPillToggleStyle())
+                .labelsHidden()
+        }
+    }
+
+    /// Percussion, scanner vibrato/chorus, Leslie, and the preamp/output knobs.
+    @ViewBuilder private var organControlsRow: some View {
+        section(label: "PERCUSSION", isOn: Binding(
+            get: { organ.percussionOn }, set: { v in updateOrgan { $0.percussionOn = v } }
+        )) {
+            VStack(alignment: .leading, spacing: 4) {
+                chipMenu(["2ND", "3RD"], selected: organ.percussionThird ? 1 : 0) { i in
+                    updateOrgan { $0.percussionThird = i == 1 }
+                }
+                chipMenu(["NORMAL", "SOFT"], selected: organ.percussionSoft ? 1 : 0) { i in
+                    updateOrgan { $0.percussionSoft = i == 1 }
+                }
+                chipMenu(["FAST", "SLOW"], selected: organ.percussionFast ? 0 : 1) { i in
+                    updateOrgan { $0.percussionFast = i == 0 }
+                }
+            }
+        }
+        .effectDivider()
+
+        section(label: "VIBRATO / CHORUS", isOn: Binding(
+            get: { organ.vibratoOn }, set: { v in updateOrgan { $0.vibratoOn = v } }
+        )) {
+            chipMenu(OrganVibrato.allCases.map(\.label), selected: organ.vibrato.rawValue) { i in
+                updateOrgan { $0.vibrato = OrganVibrato(rawValue: i) ?? .c3 }
+            }
+        }
+        .effectDivider()
+
+        section(label: "LESLIE", isOn: Binding(
+            get: { organ.leslieOn }, set: { v in updateOrgan { $0.leslieOn = v } }
+        )) {
+            VStack(spacing: 3) {
+                ForEach(LeslieSpeed.allCases, id: \.self) { speed in
+                    selectorButton(speed.label, selected: organ.leslieSpeed == speed,
+                                   help: speed == .fast ? "Fast (tremolo) — or push the mod lever up"
+                                       : speed == .slow ? "Slow (chorale)" : "Rotors stopped (brake)",
+                                   height: 15) {
+                        updateOrgan { $0.leslieSpeed = speed }
+                    }
+                }
+                caption("LEVER ↑ = FAST")
+            }
+        }
+        .effectDivider()
+
+        section(label: "ORGAN") {
+            HStack(spacing: 12) {
+                panelKnob(value: Binding(get: { organ.drive }, set: { v in updateOrgan { $0.drive = v } }),
+                          caption: "DRIVE") { "\(Int(($0 * 100).rounded()))%" }
+                panelKnob(value: Binding(get: { organ.keyClick }, set: { v in updateOrgan { $0.keyClick = v } }),
+                          caption: "CLICK") { "\(Int(($0 * 100).rounded()))%" }
+                panelKnob(value: Binding(get: { organ.leakage }, set: { v in updateOrgan { $0.leakage = v } }),
+                          caption: "LEAK") { "\(Int(($0 * 100).rounded()))%" }
+                panelKnob(value: Binding(get: { organ.volume }, set: { v in updateOrgan { $0.volume = v } }),
+                          caption: "VOLUME") { "\(Int(($0 * 100).rounded()))%" }
+            }
+        }
+    }
 
     private func updatePatch(_ mutate: (inout MoogPatch) -> Void) {
         var p = patch
@@ -130,11 +343,11 @@ struct ChannelFXPanel: View {
 
     /// 0…1-style knob on a MoogPatch Double field with an explicit range.
     private func moogKnob(_ key: WritableKeyPath<MoogPatch, Double>, caption: String,
-                          range: ClosedRange<Double> = 0...1,
+                          range: ClosedRange<Double> = 0...1, step: Double? = nil,
                           readout: @escaping (Double) -> String = { "\(Int($0 * 100))%" }) -> some View {
         panelKnob(value: Binding(get: { patch[keyPath: key] },
                                  set: { v in updatePatch { $0[keyPath: key] = v } }),
-                  caption: caption, range: range, readout: readout)
+                  caption: caption, range: range, step: step, readout: readout)
     }
 
     /// Knob on a MoogPatch Int field.
@@ -144,7 +357,7 @@ struct ChannelFXPanel: View {
         panelKnob(value: Binding(
             get: { Double(patch[keyPath: key]) },
             set: { v in updatePatch { $0[keyPath: key] = min(range.upperBound, max(range.lowerBound, Int(v.rounded()))) } }
-        ), caption: caption, range: Double(range.lowerBound)...Double(range.upperBound), readout: readout)
+        ), caption: caption, range: Double(range.lowerBound)...Double(range.upperBound), step: 1, readout: readout)
     }
 
     /// SAW/PULSE chip for one oscillator.
@@ -167,6 +380,10 @@ struct ChannelFXPanel: View {
             HStack(spacing: 12) {
                 waveChip(\.osc2Pulse)
                 moogKnob(\.osc2Level, caption: "LVL")
+                moogIntKnob(\.osc2Semis, caption: "SEMI", range: -24...24) { v in
+                    let st = Int(v)
+                    return st == 0 ? "0" : String(format: "%+dst", st)
+                }
                 moogKnob(\.osc2DetuneCents, caption: "DETUNE", range: -50...50) { v in
                     String(format: "%+.0fc", v)
                 }
@@ -198,11 +415,11 @@ struct ChannelFXPanel: View {
     @ViewBuilder private var moogFilterRow: some View {
         section(label: "FILTER") {
             HStack(spacing: 12) {
-                moogKnob(\.cutoffHz, caption: "CUTOFF", range: 20...12_000) {
+                moogKnob(\.cutoffHz, caption: "CUTOFF", range: 20...12_000, step: 10) {
                     SynthCurves.formatHz($0)
                 }
                 moogKnob(\.resonance, caption: "EMPHASIS")
-                moogKnob(\.filterEnvOctaves, caption: "ENV AMT", range: -4...4) { v in
+                moogKnob(\.filterEnvOctaves, caption: "ENV AMT", range: -4...4, step: 0.1) { v in
                     String(format: "%+.1foct", v)
                 }
                 moogKnob(\.keyTrack, caption: "KB TRK")
@@ -233,6 +450,33 @@ struct ChannelFXPanel: View {
                     v < 0.001 ? "off" : SynthCurves.formatSeconds(v)
                 }
                 moogKnob(\.volume, caption: "VOLUME")
+            }
+        }
+        .effectDivider()
+        section(label: "VOICE") {
+            HStack(spacing: 12) {
+                // All three modes visible; the active one lit (a dropdown hid them).
+                VStack(spacing: 3) {
+                    ForEach(MoogVoiceMode.allCases, id: \.self) { mode in
+                        voiceModeButton(mode)
+                    }
+                }
+                if patch.voiceMode == .unison {
+                    moogKnob(\.unisonDetuneCents, caption: "SPREAD", range: 0...50, step: 1) { v in
+                        "±\(Int(v.rounded()))c"
+                    }
+                }
+            }
+        }
+        .effectDivider()
+        section(label: "MOD WHEEL VIBRATO") {
+            HStack(spacing: 12) {
+                moogKnob(\.vibratoDepthSemis, caption: "DEPTH", range: 0...2, step: 0.05) { v in
+                    v < 0.005 ? "off" : "±\(Int((v * 100).rounded()))c"
+                }
+                moogKnob(\.vibratoHz, caption: "RATE", range: 1...10, step: 0.1) {
+                    String(format: "%.1fHz", $0)
+                }
             }
         }
     }
@@ -378,9 +622,9 @@ struct ChannelFXPanel: View {
                 section(label: "KEYS") {
                     HStack(spacing: 12) {
                         panelKnob(value: intBinding(\.keyLow, in: 0...127, clampTo: { min($0, fx.keyHigh) }),
-                                  caption: "LOW", range: 0...127) { SynthCurves.noteName(Int($0)) }
+                                  caption: "LOW", range: 0...127, step: 1) { SynthCurves.noteName(Int($0)) }
                         panelKnob(value: intBinding(\.keyHigh, in: 0...127, clampTo: { max($0, fx.keyLow) }),
-                                  caption: "HIGH", range: 0...127) { SynthCurves.noteName(Int($0)) }
+                                  caption: "HIGH", range: 0...127, step: 1) { SynthCurves.noteName(Int($0)) }
                         VStack(spacing: 4) {
                             Toggle("", isOn: Binding(
                                 get: { !fx.ignoresSustain }, set: { v in update { $0.ignoresSustain = !v } }
@@ -396,16 +640,67 @@ struct ChannelFXPanel: View {
                 section(label: "PITCH") {
                     HStack(spacing: 12) {
                         panelKnob(value: intBinding(\.octaveShift, in: -36...36),
-                                  caption: "TRANSP", range: -36...36) { v in
+                                  caption: "TRANSP", range: -36...36, step: 1) { v in
                             let st = Int(v)
                             return st == 0 ? "0" : st % 12 == 0 ? "\(st > 0 ? "+" : "")\(st / 12)oct" : "\(st > 0 ? "+" : "")\(st)st"
                         }
                         panelKnob(value: intBinding(\.bendUp, in: 0...24), caption: "BEND +",
-                                  range: 0...24) { "\(Int($0))st" }
+                                  range: 0...24, step: 1) { "\(Int($0))st" }
                         panelKnob(value: intBinding(\.bendDown, in: 0...24), caption: "BEND −",
-                                  range: 0...24) { "\(Int($0))st" }
+                                  range: 0...24, step: 1) { "\(Int($0))st" }
                     }
                 }
+                .effectDivider(!isMoog && !isOrgan)
+                if !isMoog && !isOrgan {
+                    // Moog layers use the wheel for vibrato (OSC panel), not tremolo.
+                    // Imported programs that morph the wheel switch tremolo off.
+                    section(label: fx.wheelMorphed ? "MOD TREM (WHEEL MORPHED)" : "MOD WHEEL TREM") {
+                        HStack(spacing: 12) {
+                            panelKnob(value: Binding(
+                                get: { fx.wheelTremDepth }, set: { v in update { $0.wheelTremDepth = v } }
+                            ), caption: "DEPTH", range: 0...2) { "\(Int(($0 * 100).rounded()))%" }
+                            panelKnob(value: Binding(
+                                get: { fx.wheelTremHz }, set: { v in update { $0.wheelTremHz = v } }
+                            ), caption: "RATE", range: 1...12, step: 0.1) { String(format: "%.1fHz", $0) }
+                                .disabled(isSoundFont)
+                                .opacity(isSoundFont ? 0.4 : 1)
+                        }
+                        .disabled(fx.wheelMorphed)
+                        .opacity(fx.wheelMorphed ? 0.4 : 1)
+                    }
+                }
+    }
+
+    /// One MONO / POLY / UNISON selector button (Moog VOICE section).
+    private func voiceModeButton(_ mode: MoogVoiceMode) -> some View {
+        let tip: String = switch mode {
+        case .mono: "One note at a time, newest key wins (classic Minimoog)"
+        case .poly: "Chords: one voice per key, up to \(MoogSynth.polyVoices)"
+        case .unison: "\(MoogSynth.unisonVoices) detuned voices stacked on each note — a huge lead"
+        }
+        return selectorButton(mode.label, selected: patch.voiceMode == mode, help: tip) {
+            updatePatch { $0.voiceMode = mode }
+        }
+    }
+
+    /// A visible choice button (stack several for a selector): filled red
+    /// when selected, outlined otherwise. Used where the options should be
+    /// seen at a glance rather than hidden in a dropdown.
+    private func selectorButton(_ title: String, selected: Bool, help tip: String, height: CGFloat = 18,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(NordFont.font(8, weight: .semibold))
+                .foregroundStyle(selected ? .white : NordColor.subtext)
+                .frame(width: 58, height: height)
+                .background(RoundedRectangle(cornerRadius: 4)
+                    .fill(selected ? NordColor.red : NordColor.card))
+                .overlay(RoundedRectangle(cornerRadius: 4)
+                    .stroke(NordColor.red.opacity(selected ? 0 : 0.5), lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tip)
     }
 
     /// Synth row 1: voice mode, filter model, filter envelope, amp envelope,
@@ -587,7 +882,7 @@ struct ChannelFXPanel: View {
                                 .opacity(fx.arpMode == SynthArpMode.gate.rawValue ? 0.4 : 1)
                             }
                             panelKnob(value: intBinding(\.arpOctaves, in: 1...4), caption: "RANGE",
-                                      range: 1...4) { "\(Int($0))oct" }
+                                      range: 1...4, step: 1) { "\(Int($0))oct" }
                             panelKnob(value: Binding(
                                 get: { fx.arpRate }, set: { v in update { $0.arpRate = v } }
                             ), caption: "RATE") { n in
@@ -617,12 +912,12 @@ struct ChannelFXPanel: View {
         return HStack(spacing: 10) {
             browseButton("chevron.left", delta: -1, enabled: context != nil)
             VStack(alignment: .leading, spacing: 1) {
-                Text(channel.entry.name)
+                Text(channel.entry?.name ?? "EMPTY")
                     .font(NordFont.font(13, weight: .bold))
                     .foregroundStyle(NordColor.text)
                     .lineLimit(1)
                 if let (list, index) = context {
-                    Text("\(model.catalogEntry(for: channel.entry.url)?.category.rawValue.uppercased() ?? "") · \(index + 1) / \(list.count)")
+                    Text("\(channel.entry.flatMap { model.catalogEntry(for: $0.url) }?.category.rawValue.uppercased() ?? "") · \(index + 1) / \(list.count)")
                         .font(NordFont.font(8, weight: .medium))
                         .foregroundStyle(NordColor.subtext)
                 }
@@ -651,10 +946,11 @@ struct ChannelFXPanel: View {
     /// Load a preset JSON and apply it to this channel's sound (kept per
     /// sound, like knob edits).
     private func importPreset() {
+        guard let entry = channel.entry else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = isMoog
             ? [UTType(filenameExtension: "moog") ?? .json]
-            : [.json]
+            : isOrgan ? [UTType(filenameExtension: "organ") ?? .json] : [.json]
         panel.allowsMultipleSelection = false
         panel.message = "Import an FX preset (JSON)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -662,11 +958,15 @@ struct ChannelFXPanel: View {
             if isMoog {
                 let preset = try MoogPreset.decode(from: Data(contentsOf: url))
                 model.setMoogPatch(preset.patch, for: channel)
-                model.status = "Preset “\(preset.name)” → \(channel.entry.name)"
+                model.status = "Preset “\(preset.name)” → \(entry.name)"
+            } else if isOrgan {
+                let preset = try OrganPreset.decode(from: Data(contentsOf: url))
+                model.setOrganPatch(preset.patch, for: channel)
+                model.status = "Preset “\(preset.name)” → \(entry.name)"
             } else {
                 let preset = try FXPreset.decode(from: Data(contentsOf: url))
                 model.setLayerFX(preset.fx, for: channel)
-                model.status = "Preset “\(preset.name)” → \(channel.entry.name)"
+                model.status = "Preset “\(preset.name)” → \(entry.name)"
             }
         } catch {
             model.status = "Preset import failed: \(error.localizedDescription)"
@@ -676,21 +976,27 @@ struct ChannelFXPanel: View {
     /// Save this channel's current FX state as a preset JSON (.moog for moog
     /// channels).
     private func exportPreset() {
+        guard let entry = channel.entry else { return }
         let panel = NSSavePanel()
         if isMoog {
             panel.allowedContentTypes = [UTType(filenameExtension: "moog") ?? .json]
-            panel.nameFieldStringValue = "\(channel.entry.name).moog"
+            panel.nameFieldStringValue = "\(entry.name).moog"
+        } else if isOrgan {
+            panel.allowedContentTypes = [UTType(filenameExtension: "organ") ?? .json]
+            panel.nameFieldStringValue = "\(entry.name).organ"
         } else {
             panel.allowedContentTypes = [.json]
-            panel.nameFieldStringValue = "\(channel.entry.name).json"
+            panel.nameFieldStringValue = "\(entry.name).json"
         }
         panel.message = "Export the current FX as a preset"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             if isMoog {
-                try MoogPreset(name: channel.entry.name, patch: patch).encode().write(to: url)
+                try MoogPreset(name: entry.name, patch: patch).encode().write(to: url)
+            } else if isOrgan {
+                try OrganPreset(name: entry.name, patch: organ).encode().write(to: url)
             } else {
-                try FXPreset(name: channel.entry.name, fx: fx).encode().write(to: url)
+                try FXPreset(name: entry.name, fx: fx).encode().write(to: url)
             }
             model.status = "Preset saved: \(url.lastPathComponent)"
         } catch {
@@ -742,22 +1048,27 @@ struct ChannelFXPanel: View {
     /// Compact drop-down chip for enumerated settings (filter type, LFO shape…).
     private func chipMenu(_ options: [String], selected: Int,
                           onSelect: @escaping (Int) -> Void) -> some View {
+        // macOS draws a borderless Menu's label as plain text and drops any
+        // background on it — so the chip (box + ▾) is drawn around the Menu
+        // itself, where it survives.
         Menu {
             ForEach(options.indices, id: \.self) { i in
                 Button(options[i]) { onSelect(i) }
             }
         } label: {
-            Text(options.indices.contains(selected) ? options[selected] : "—")
+            Text((options.indices.contains(selected) ? options[selected] : "—") + " ▾")
                 .font(NordFont.font(8, weight: .semibold))
                 .foregroundStyle(NordColor.text)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 4).fill(NordColor.card))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(NordColor.red.opacity(0.5), lineWidth: 1))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(RoundedRectangle(cornerRadius: 4).fill(NordColor.card))
+        .overlay(RoundedRectangle(cornerRadius: 4)
+            .stroke(NordColor.red.opacity(0.5), lineWidth: 1)
+            .allowsHitTesting(false))
     }
 
     private func caption(_ text: String) -> some View {
@@ -793,14 +1104,17 @@ struct ChannelFXPanel: View {
     /// Knob with caption below and a live readout above (readout via closure).
     /// Default readout shows the value × 12 (±12 dB for the EQ range −1…1).
     private func panelKnob(value: Binding<Double>, caption: String, range: ClosedRange<Double> = 0...1,
+                           step: Double? = nil,
                            readout: @escaping (Double) -> String = { "\(Int($0 * 12))" }) -> some View {
-        VStack(spacing: 2) {
-            Text(readout(value.wrappedValue))
+        let text = readout(value.wrappedValue)
+        return VStack(spacing: 2) {
+            Text(text)
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(NordColor.subtext)
                 .lineLimit(1)
                 .fixedSize()
-            Knob(value: value, label: caption, range: range, diameter: 34)
+            Knob(value: value, label: caption, range: range, diameter: 34,
+                 readout: text, step: step)
         }
     }
 }

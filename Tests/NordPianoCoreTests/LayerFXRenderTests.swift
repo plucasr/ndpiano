@@ -20,7 +20,7 @@ final class LayerFXRenderTests: XCTestCase {
                             configure: (inout PianoPlayer.LayerFX) -> Void) throws -> (peak: Int, crossings: Int) {
         let player = PianoPlayer(midiInput: false)
         try player.start()
-        defer { player.stopRecording() }
+        defer { player.stop() } // release the output unit (see PianoPlayer.stop)
         let id = UUID()
         try player.addSampleLayer(bytes: fixture, id: id)
         var fx = PianoPlayer.LayerFX()
@@ -135,7 +135,7 @@ final class LayerFXRenderTests: XCTestCase {
                          play: (PianoPlayer) -> Void) throws -> [Int16] {
         let player = PianoPlayer(midiInput: false)
         try player.start()
-        defer { player.stopRecording() }
+        defer { player.stop() } // release the output unit (see PianoPlayer.stop)
         let id = UUID()
         try player.addSampleLayer(bytes: fixture, id: id)
         var fx = PianoPlayer.LayerFX()

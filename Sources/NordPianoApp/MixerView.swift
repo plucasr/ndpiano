@@ -9,20 +9,42 @@ struct MixerView: View {
     @EnvironmentObject private var model: PlayerModel
 
     var body: some View {
-        if model.channels.isEmpty { EmptyView() } else {
-            ScrollView(.horizontal, showsIndicators: true) {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(model.channels) { channel in
-                        ChannelStrip(channel: channel)
-                    }
+        ScrollView(.horizontal, showsIndicators: true) {
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(model.channels) { channel in
+                    ChannelStrip(channel: channel)
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 6)
+                newChannelCard
             }
-            .frame(height: 208)
-            .background(NordColor.card)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
         }
+        .frame(height: 208)
+        .background(NordColor.card)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// Trailing "+" card: appends an empty channel to author a sound into.
+    private var newChannelCard: some View {
+        Button { model.addEmptyChannel() } label: {
+            VStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .font(NordFont.font(14, weight: .bold))
+                Text("NEW\nCHANNEL")
+                    .font(NordFont.font(7, weight: .semibold))
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(NordColor.subtext)
+            .frame(width: 60)
+            .frame(maxHeight: .infinity)
+            .background(NordColor.background)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4]))
+                .foregroundStyle(NordColor.subtext.opacity(0.5)))
+        }
+        .buttonStyle(.plain)
+        .help("Add an empty channel")
     }
 }
 
@@ -31,13 +53,66 @@ private struct ChannelStrip: View {
     let channel: PlayerModel.ChannelState
     @State private var showFX = false
     @State private var showBrowser = false
+    @State private var showCreate = false
 
-    private var entry: PlayerModel.PianoEntry { channel.entry }
-    private var isMuted: Bool { model.muted.contains(entry.url) }
     private var isSelected: Bool { model.selectedChannelID == channel.id }
 
     var body: some View {
-        VStack(spacing: 6) {
+        if let entry = channel.entry {
+            loadedStrip(entry)
+        } else {
+            emptyStrip
+        }
+    }
+
+    /// Placeholder for an empty channel: create a sound from the dialog.
+    private var emptyStrip: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("EMPTY")
+                    .font(NordFont.font(10, weight: .semibold))
+                    .foregroundStyle(NordColor.subtext)
+                Spacer()
+                Button { model.removeChannel(channel) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(NordFont.font(10))
+                        .foregroundStyle(NordColor.subtext)
+                }
+                .buttonStyle(.plain)
+                .help("Remove channel")
+            }
+            Button { showCreate = true } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "plus.square.on.square")
+                        .font(NordFont.font(14))
+                    Text("CREATE…")
+                        .font(NordFont.font(8, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(NordColor.red.opacity(0.8), in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help("Create or import a sound into this channel")
+            .popover(isPresented: $showCreate, arrowEdge: .bottom) {
+                NewSoundDialog(channel: channel, close: { showCreate = false })
+                    .environmentObject(model)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(width: 110)
+        .background(NordColor.background)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6)
+            .stroke(NordColor.red.opacity(isSelected ? 0.9 : 0.25), lineWidth: isSelected ? 2 : 1))
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectedChannelID = channel.id }
+    }
+
+    private func loadedStrip(_ entry: PlayerModel.PianoEntry) -> some View {
+        let isMuted = model.muted.contains(entry.url)
+        return VStack(spacing: 6) {
             HStack(spacing: 4) {
                 Text(entry.name)
                     .font(NordFont.font(10, weight: .semibold))
@@ -121,6 +196,11 @@ private struct ChannelStrip: View {
         .contentShape(Rectangle())
         .onTapGesture { model.selectedChannelID = channel.id }
         .animation(.easeInOut(duration: 0.15), value: isMuted)
+        .contextMenu {
+            if model.isSceneLocal(channel) {
+                Button("Save to Library…") { model.promoteToLibrary(channel) }
+            }
+        }
     }
 }
 
@@ -135,12 +215,12 @@ private struct SoundBrowserPopover: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Text("BROWSE \(model.catalogEntry(for: channel.entry.url)?.category.rawValue.uppercased() ?? "SOUNDS")")
+            Text("BROWSE \(channel.entry.flatMap { model.catalogEntry(for: $0.url) }?.category.rawValue.uppercased() ?? "SOUNDS")")
                 .font(NordFont.font(9, weight: .bold))
                 .foregroundStyle(NordColor.red)
             HStack(spacing: 10) {
                 stepButton("chevron.left", delta: -1)
-                Text(channel.entry.name)
+                Text(channel.entry?.name ?? "EMPTY")
                     .font(NordFont.font(11, weight: .semibold))
                     .foregroundStyle(NordColor.text)
                     .lineLimit(2)

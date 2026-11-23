@@ -87,14 +87,14 @@ struct EnginePanelView: View {
             if let loaded { model.selectedChannelID = loaded.id }
         } label: {
             HStack {
-                if let loaded {
+                if let loaded, let entry = loaded.entry {
                     Circle().fill(NordColor.red).frame(width: 6, height: 6)
-                    Text(loaded.entry.name)
+                    Text(entry.name)
                         .font(NordFont.font(12, weight: .semibold))
                         .foregroundStyle(NordColor.text)
                         .lineLimit(1)
                     Spacer()
-                    Text("\(model.catalogEntry(for: loaded.entry.url)?.subcategory?.uppercased() ?? "—") · v\(loaded.entry.version)")
+                    Text("\(model.catalogEntry(for: entry.url)?.subcategory?.uppercased() ?? "—") · v\(entry.version)")
                         .font(NordFont.font(8, weight: .medium))
                         .foregroundStyle(NordColor.subtext)
                 } else {

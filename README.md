@@ -28,6 +28,7 @@
 - **CLI** — inspect library files (`info`), play a scale to verify decoding (`demo`), or play live over MIDI (`play`)
 - **Real-time engine** — low-latency CoreMIDI input and CoreAudio/AVAudioEngine output, polyphonic voices with loops, release envelope, and sustain pedal support
 - **Native decoders** — Swift ports of the NSP/CNSP (piano) and NW1 (sample) codecs, decoded locally on your machine
+- **Sound authoring** — empty mixer channels can create sounds from `.moog` patches, `.synth` configurations, or NW2 program slots; see `MOOG_PRESETS.md`, `SYNTH_PRESETS.md`, and `SOUND_IMPORT.md` for the formats
 
 ## Requirements
 

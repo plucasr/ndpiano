@@ -89,6 +89,7 @@ public final class MoogVoice {
     private var held: [(note: Int, velocity: Int)] = []
     private var velocityLevel = 1.0
     private var currentHz = 440.0
+    private var hasPlayed = false
     private var osc = (PolyBlepOsc(), PolyBlepOsc(), PolyBlepOsc())
     private var ladder = Ladder()
     private var filterEnv = Contour()
@@ -99,9 +100,14 @@ public final class MoogVoice {
     public private(set) var pitchHz = 440.0
     /// Pitch wheel offset in semitones, set per render block by the host.
     public var bendSemis: Double = 0
-    /// Mod wheel → vibrato depth in semitones (0 = off); ~5.5 Hz triangle LFO.
+    /// Mod wheel → vibrato depth in semitones (0 = off); sine LFO at the
+    /// patch's `vibratoHz`. The host scales the wheel by `vibratoDepthSemis`.
     public var vibratoSemis: Double = 0
     private var vibratoPhase: Double = 0
+    /// Fixed per-voice detune in cents (unison spread), set by MoogSynth.
+    public var detuneCents: Double = 0
+    /// Output scale set by MoogSynth (poly/unison headroom); 1 = mono.
+    public var outputGain: Double = 1
     /// True once the amp contour has finished after the last note-off.
     public var isSilent: Bool { held.isEmpty && ampEnv.stage == .idle }
 
@@ -117,7 +123,10 @@ public final class MoogVoice {
         velocityLevel = pow(Double(velocity) / 127, 1.5)
         let target = Self.noteHz(note)
         if retrigger {
-            currentHz = patch.glideSeconds > 0 ? currentHz : target
+            // Glide from the last note played — but a voice's very first note
+            // starts on pitch (no slide up from the 440 Hz power-on value).
+            currentHz = patch.glideSeconds > 0 && hasPlayed ? currentHz : target
+            hasPlayed = true
             filterEnv.gateOn()
             ampEnv.gateOn()
         }
@@ -157,11 +166,11 @@ public final class MoogVoice {
         let targetHz = held.last.map { Self.noteHz($0.note) } ?? currentHz
         // Exponential glide: time constant ≈ 1/5 of the set time (5τ ≈ settled).
         let glideCoef = p.glideSeconds > 0 ? exp(-5 / (p.glideSeconds * rate)) : 0.0
-        let osc2Mul = pow(2, p.osc2DetuneCents / 1200)
+        let osc2Mul = pow(2, (Double(p.osc2Semis) * 100 + p.osc2DetuneCents) / 1200)
         let osc3Mul = pow(2, Double(p.osc3Octave) + p.osc3DetuneCents / 1200)
-        let bendMul = pow(2, bendSemis / 12)
+        let bendMul = pow(2, (bendSemis + detuneCents / 100) / 12)
         let vibratoActive = abs(vibratoSemis) > 0.0001
-        let vibratoRate = 5.5 / rate // cycles per sample
+        let vibratoRate = min(20, max(0.1, p.vibratoHz)) / rate // cycles per sample
         let mixerDrive = 1.0 // fixed for the minimal voice; drive lives in ladder tanh
         for i in 0..<frames {
             if glideCoef > 0 {
@@ -196,7 +205,7 @@ public final class MoogVoice {
                 * pow(2, p.keyTrack * noteOctaves + p.filterEnvOctaves * fEnv)
             let filtered = ladder.tick(mixed * mixerDrive, hz: cutoff, res: p.resonance, rate: rate)
 
-            out[i] += Float(filtered * aEnv * velocityLevel * p.volume)
+            out[i] += Float(filtered * aEnv * velocityLevel * p.volume * outputGain)
         }
     }
 

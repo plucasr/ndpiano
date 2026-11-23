@@ -19,6 +19,7 @@ struct ContentView: View {
             main
             footer
         }
+        .knobStepperHost()
         .background(NordColor.background.ignoresSafeArea())
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .dropDestination(for: URL.self) { urls, _ in
@@ -423,7 +424,7 @@ struct ContentView: View {
     /// UTTypes for the file pickers. Unknown extensions ("sfz") get a dynamic
     /// type via the conformingTo: fallback.
     private var supportedTypes: [UTType] {
-        ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "moog", "nw2pbundle", "ne6pbundle", "ns4pbundle"].compactMap {
+        ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "moog", "organ", "synth", "nw2pbundle", "ne6pbundle", "ns4pbundle"].compactMap {
             UTType(filenameExtension: $0) ?? UTType(filenameExtension: $0, conformingTo: .data)
         }
     }
@@ -887,7 +888,8 @@ struct ContentView: View {
                         Knob(value: Binding(
                             get: { (model.velocity - 1) / 126 },
                             set: { model.velocity = 1 + $0 * 126 }
-                        ), label: "", diameter: 40)
+                        ), label: "VELOCITY", diameter: 40, readout: "\(Int(model.velocity))",
+                           step: 1.0 / 126, showsLabel: false)
                         Text("VELOCITY")
                             .font(NordFont.font(8, weight: .semibold))
                             .foregroundStyle(NordColor.red)
@@ -896,7 +898,8 @@ struct ContentView: View {
                         Text("\(Int(model.masterVolume * 100))%")
                             .font(.system(size: 8, design: .monospaced))
                             .foregroundStyle(NordColor.text)
-                        Knob(value: $model.masterVolume, label: "", diameter: 40)
+                        Knob(value: $model.masterVolume, label: "VOLUME", diameter: 40,
+                             readout: "\(Int(model.masterVolume * 100))%", showsLabel: false)
                         Text("VOLUME")
                             .font(NordFont.font(8, weight: .semibold))
                             .foregroundStyle(NordColor.red)
@@ -908,7 +911,9 @@ struct ContentView: View {
                         Knob(value: Binding(
                             get: { min(1, max(0, model.boostDb / 12)) },
                             set: { model.boostDb = $0 * 12 }
-                        ), label: "", diameter: 40)
+                        ), label: "BOOST", diameter: 40,
+                           readout: model.boostDb <= 0.05 ? "0" : "+\(Int(model.boostDb.rounded())) dB",
+                           step: 1.0 / 12, showsLabel: false)
                         Text("BOOST")
                             .font(NordFont.font(8, weight: .semibold))
                             .foregroundStyle(NordColor.red)
@@ -971,7 +976,7 @@ struct ContentView: View {
                 .foregroundStyle(NordColor.subtext)
                 .lineLimit(1)
                 .fixedSize()
-            Knob(value: value, label: caption, diameter: 38)
+            Knob(value: value, label: caption, diameter: 38, readout: readout)
         }
     }
 
@@ -1049,12 +1054,19 @@ extension View {
     /// view's trailing edge (out of layout flow, like CSS height:100% of the
     /// container), so it spans the group's height without affecting layout.
     func effectDivider() -> some View {
-        padding(.trailing, 10)
+        effectDivider(true)
+    }
+
+    /// Divider only when `shown` (e.g. when another section follows conditionally).
+    func effectDivider(_ shown: Bool) -> some View {
+        padding(.trailing, shown ? 10 : 0)
             .background(alignment: .trailing) {
-                Rectangle()
-                    .fill(NordColor.red)
-                    .frame(width: 1)
-                    .padding(.vertical, 8)
+                if shown {
+                    Rectangle()
+                        .fill(NordColor.red)
+                        .frame(width: 1)
+                        .padding(.vertical, 8)
+                }
             }
     }
 }

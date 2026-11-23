@@ -5,6 +5,7 @@ import CoreMIDI
 import NordPianoCore
 import NordPianoEngine
 import NordMoog
+import NordTonewheel
 
 private extension Array {
     subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
@@ -34,10 +35,11 @@ final class PlayerModel: ObservableObject {
     @Published var library: [PianoEntry] = []
 
     /// One mixer channel: a stable slot ID (the engine's layer ID) holding a
-    /// sound. Ordered — mixer strips and scenes follow this order.
+    /// sound — or nothing yet (an empty channel created to author a sound
+    /// into). Ordered — mixer strips and scenes follow this order.
     struct ChannelState: Identifiable, Hashable {
         let id: UUID
-        var entry: PianoEntry
+        var entry: PianoEntry?
     }
     /// The layered channels, in order. Replaces the old `selected` set.
     @Published var channels: [ChannelState] = []
@@ -47,7 +49,7 @@ final class PlayerModel: ObservableObject {
     @Published var highlighted: PianoEntry?
 
     /// Sounds currently loaded, as a set (row highlighting, gains slider).
-    var selected: Set<PianoEntry> { Set(channels.map(\.entry)) }
+    var selected: Set<PianoEntry> { Set(channels.compactMap(\.entry)) }
     @Published var gains: [URL: Float] = [:]
     /// Muted layers (mixer mute buttons).
     @Published var muted: Set<URL> = []
@@ -570,7 +572,38 @@ final class PlayerModel: ObservableObject {
         }
         fx.ignoresSustain = v("Common.sustainEnable") == 0
         if let pan = p.value("common.slotPan\(slot)") { fx.pan = Double(pan) / 60 }
-        if let oct = v("Common.octaveShift") { fx.octaveShift = Int(oct) * 12 } // octaves → semitones
+        // Per-slot octave shift plus the program-global ones the hardware
+        // applies on top: global octave shift and transpose (semitones).
+        var semis = Int(v("Common.octaveShift") ?? 0) * 12 // octaves → semitones
+        if p.value("common.octShiftGlobalEnable") == 1, let g = p.value("common.octShiftGlobal") {
+            semis += g * 12
+        }
+        if p.value("common.transposeEnable") == 1, let t = p.value("common.transposeValue") {
+            semis += t
+        }
+        fx.octaveShift = semis
+        // Keyboard split: slotGroup is a per-slot bitmask — set bits mark the
+        // slots assigned above the split point (assumption: Nord's group
+        // convention; splWidth crossfades are not reproduced). Only the
+        // single-boundary case maps cleanly onto a bitmask; with several
+        // boundaries enabled the slots keep playing full range.
+        if p.value("common.splEnable") == 1 {
+            let boundaries = [("Low", p.value("common.splPosLow") ?? 0),
+                              ("Mid", p.value("common.splPosMid") ?? 0),
+                              ("High", p.value("common.splPosHigh") ?? 0)]
+                .filter { p.value("common.splEnable\($0.0)") == 1 }
+            if boundaries.count == 1, let group = p.value("common.slotGroup"),
+               let slotBit = FwProgram.nw2Slots.firstIndex(of: slot) {
+                // Nord split positions: C/F# alternating from C2 (MIDI 36).
+                let splitNotes = [36, 41, 48, 53, 60, 65, 72, 77]
+                let note = splitNotes[min(splitNotes.count - 1, max(0, boundaries[0].1))]
+                if (group >> slotBit) & 1 == 1 {
+                    fx.keyLow = note
+                } else {
+                    fx.keyHigh = note - 1
+                }
+            }
+        }
         if let atk = v("AmpEnv.ampEnvAtk") { fx.attackNorm = envAttackNorm(atk) }
         if let sus = v("AmpEnv.ampEnvSus"), sus < 127 {
             fx.ampSustain = sus / 127
@@ -622,16 +655,22 @@ final class PlayerModel: ObservableObject {
             fx.delayOn = true
             fx.delayMix = (v("Delay.dlyMix") ?? 0) / 127
             fx.delayFeedback = (v("Delay.dlyFbkAmt") ?? 0) / 127
-            // Clock-divided rate → seconds approximation within our 0…2 s range.
-            fx.delayTime = min(2, (v("Delay.dlyRateClkDiv") ?? 0) / 16383 * 2)
+            // Free rate (dlyClkEnable off): the value is the time in 0.1 ms
+            // steps (factory programs store 5248 ≈ 525 ms, 8192 ≈ 819 ms).
+            // Clock-synced values are divisions against the master clock —
+            // approximated with the same scale.
+            fx.delayTime = min(2, (v("Delay.dlyRateClkDiv") ?? 0) / 10_000)
         }
         if v("Reverb.rvbEnable") == 1 {
             fx.reverbOn = true
             fx.reverbMix = (v("Reverb.rvbAmt") ?? 0) / 127
             fx.reverbSize = (v("Reverb.rvbType") ?? 0) / 4
         }
-        // Mod FX (chorus/phaser/flanger family) — approximated by our chorus.
-        if v("Fx.fxEnable") == 1 {
+        // Mod FX, NW2 types (OS 1.24 labels): 0 Tremolo, 1 Ring Mod, 2 Phaser,
+        // 3 Chorus, 4 Ensemble, 5 Vibe (6 unresolved — factory banks use it).
+        // Only the modulation family has a chorus approximation; Tremolo and
+        // Ring Mod would sound wrong as chorus, so they're skipped.
+        if v("Fx.fxEnable") == 1, Int(v("Fx.fxType") ?? 3) >= 2 {
             fx.chorusOn = true
             fx.chorusDepth = (v("Fx.fxAmt") ?? 32) / 127
             fx.chorusRate = (v("Fx.fxRateClkDiv") ?? 38) / 127
@@ -647,7 +686,10 @@ final class PlayerModel: ObservableObject {
         // Vibrato: pitch, with its own source mode (Stage 4 order assumed).
         fx.vibMode = Int(v("Common.vibratoMode") ?? 0)
         fx.vibDepth = (v("Vibrato.vibratoAmount") ?? 0) / 50
-        fx.vibRate = (v("Vibrato.vibratoRate") ?? 30) / 60
+        // NW2 vibrato rate 0…60 ≈ 0.1 Hz steps (0–6 Hz); convert Hz into the
+        // engine's 2…8 Hz norm rather than treating the raw value as one.
+        let vibHz = (v("Vibrato.vibratoRate") ?? 30) / 10
+        fx.vibRate = min(1, max(0, (vibHz - 2) / 6))
         // Arpeggiator (direction field is `arpPattern` on the Wave 2).
         if v("Arp.arpRun") == 1 {
             fx.arpOn = true
@@ -669,7 +711,8 @@ final class PlayerModel: ObservableObject {
         let category = SoundClassifier.category(ext: ext, name: name, sourceFolder: folder)
         let subcategory: String? = switch category {
         case .piano: SoundClassifier.pianoSubcategory(name: name)?.rawValue
-        case .organ: SoundClassifier.organSubcategory(name: name)?.rawValue
+        case .organ: ext == "organ" ? OrganSubcategory.hammond.rawValue
+            : SoundClassifier.organSubcategory(name: name)?.rawValue
         case .synth: SoundClassifier.synthSubcategory(name: name)?.rawValue
         case .orchestral: SoundClassifier.orchestralSubcategory(name: name)?.rawValue
         case .moog, .other: nil
@@ -690,7 +733,7 @@ final class PlayerModel: ObservableObject {
     /// The channel currently holding a sound of this engine category (the
     /// panel's "loaded slot" card), if any.
     func loadedChannel(in category: SoundCategory) -> ChannelState? {
-        channels.first { catalogEntry(for: $0.entry.url)?.category == category }
+        channels.first { $0.entry.flatMap { catalogEntry(for: $0.url) }?.category == category }
     }
 
     /// Bridge a catalog entry to the library row model (URL-keyed selection).
@@ -734,6 +777,8 @@ final class PlayerModel: ObservableObject {
         var layerFX: [String: PianoPlayer.LayerFX] = [:]
         /// Moog patches by sound path (optional for pre-moog scenes).
         var moogPatches: [String: MoogPatch]? = nil
+        /// Tonewheel organ patches by sound path (optional for older scenes).
+        var organPatches: [String: OrganPatch]? = nil
         var fx = MasterFX()
     }
 
@@ -752,7 +797,7 @@ final class PlayerModel: ObservableObject {
         fx.delayFeedback = delayFeedback; fx.delayMix = delayMix
         fx.reverbOn = reverbOn; fx.reverbMix = reverbMix; fx.reverbSize = reverbSize
         fx.boostDb = boostDb
-        let urls = channels.map(\.entry.url) // channel order, not set order
+        let urls = channels.compactMap(\.entry).map(\.url) // channel order, not set order
         let catalogByPath = Dictionary(uniqueKeysWithValues: catalog.entries.map { ($0.path, $0.id) })
         return Scene(
             name: name,
@@ -762,6 +807,7 @@ final class PlayerModel: ObservableObject {
             muted: muted.map(\.path),
             layerFX: Dictionary(uniqueKeysWithValues: urls.compactMap { u in layerFX[u].map { (u.path, $0) } }),
             moogPatches: Dictionary(uniqueKeysWithValues: urls.compactMap { u in moogPatches[u].map { (u.path, $0) } }),
+            organPatches: Dictionary(uniqueKeysWithValues: urls.compactMap { u in organPatches[u].map { (u.path, $0) } }),
             fx: fx)
     }
 
@@ -820,6 +866,7 @@ final class PlayerModel: ObservableObject {
         muted = Set(scene.muted.map { URL(fileURLWithPath: $0) })
         for (path, fx) in scene.layerFX { layerFX[URL(fileURLWithPath: path)] = fx }
         for (path, patch) in scene.moogPatches ?? [:] { moogPatches[URL(fileURLWithPath: path)] = patch }
+        for (path, patch) in scene.organPatches ?? [:] { organPatches[URL(fileURLWithPath: path)] = patch }
         let fx = scene.fx
         filterOn = fx.filterOn; filterNorm = fx.filterNorm
         compOn = fx.compOn; compAmount = fx.compAmount
@@ -831,11 +878,13 @@ final class PlayerModel: ObservableObject {
         // syncLayers only pushes gain/mute/FX to newly added layers — refresh all.
         if let player {
             for channel in channels {
-                player.setLayerGain(gains[channel.entry.url] ?? defaultGain(for: channel.entry.url), id: channel.id)
-                player.setLayerMuted(muted.contains(channel.entry.url), id: channel.id)
-                player.setLayerFX(layerFX[channel.entry.url] ?? PianoPlayer.LayerFX(), id: channel.id)
-                if let patch = moogPatches[channel.entry.url] { player.setMoogPatch(patch, id: channel.id) }
-                applyDrawbars(layerFX[channel.entry.url] ?? PianoPlayer.LayerFX(), for: channel)
+                guard let entry = channel.entry else { continue }
+                player.setLayerGain(gains[entry.url] ?? defaultGain(for: entry.url), id: channel.id)
+                player.setLayerMuted(muted.contains(entry.url), id: channel.id)
+                player.setLayerFX(layerFX[entry.url] ?? PianoPlayer.LayerFX(), id: channel.id)
+                if let patch = moogPatches[entry.url] { player.setMoogPatch(patch, id: channel.id) }
+                if let patch = organPatches[entry.url] { player.setOrganPatch(patch, id: channel.id) }
+                applyDrawbars(layerFX[entry.url] ?? PianoPlayer.LayerFX(), for: channel)
             }
         }
         status = missing == 0
@@ -914,6 +963,11 @@ final class PlayerModel: ObservableObject {
             moogPatches = Dictionary(uniqueKeysWithValues: saved.map { (URL(fileURLWithPath: $0.key), $0.value) })
         }
         seedMoogPresets()
+        if let data = UserDefaults.standard.data(forKey: "organPatches"),
+           let saved = try? JSONDecoder().decode([String: OrganPatch].self, from: data) {
+            organPatches = Dictionary(uniqueKeysWithValues: saved.map { (URL(fileURLWithPath: $0.key), $0.value) })
+        }
+        seedOrganPresets()
         if let data = UserDefaults.standard.data(forKey: "scenes"),
            let saved = try? JSONDecoder().decode([Scene].self, from: data) {
             scenes = saved
@@ -926,27 +980,79 @@ final class PlayerModel: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(dict), forKey: "layerFX")
     }
 
-    /// First launch: write the MoogFactory bank as .moog files into the managed
-    /// library and register them, so the MOOG panel has starting points. Runs
-    /// once ever (defaults flag) and only into an empty MOOG category, so the
-    /// user can delete presets without them coming back.
+    /// Write any MoogFactory preset this install hasn't received yet as a
+    /// .moog file into Library/Moog and register it. Tracks the names it has
+    /// offered (defaults), so presets the user deletes don't come back while
+    /// presets added to the factory bank later still arrive.
     private func seedMoogPresets() {
         let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "moogSeeded") else { return }
+        var offered = Set(defaults.stringArray(forKey: "moogSeededNames") ?? [])
+        if offered.isEmpty && defaults.bool(forKey: "moogSeeded") {
+            // Installs seeded by the original one-shot pass got the first 7.
+            offered = Set(MoogFactory.presets.prefix(7).map(\.name))
+        }
         defaults.set(true, forKey: "moogSeeded")
-        guard catalog.entries(in: .moog).isEmpty else { return }
+        let pending = MoogFactory.presets.filter { !offered.contains($0.name) }
+        guard !pending.isEmpty else { return }
         let dir = SoundCatalog.defaultLibraryRoot.appendingPathComponent("Moog", isDirectory: true)
         guard let _ = try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         else { return }
-        for (name, patch) in MoogFactory.presets {
+        for (name, patch) in pending {
+            offered.insert(name)
             let url = dir.appendingPathComponent("\(name).moog")
-            guard let data = try? MoogPreset(name: name, patch: patch).encode(),
+            guard !catalog.entries.contains(where: { $0.path == url.path }),
+                  let data = try? MoogPreset(name: name, patch: patch).encode(),
                   let _ = try? data.write(to: url) else { continue }
             catalog.entries.append(CatalogEntry(name: name, version: "", category: .moog,
                                                 subcategory: nil, path: url.path,
                                                 sizeBytes: Int64(data.count)))
         }
+        defaults.set(Array(offered).sorted(), forKey: "moogSeededNames")
         try? catalog.save()
+    }
+
+    /// First launch with the tonewheel engine: write the OrganFactory bank as
+    /// .organ files into Library/Organ/Tonewheel and register them (organ ›
+    /// hammond). Once ever, so deleted presets stay deleted.
+    private func seedOrganPresets() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "organSeeded") else { return }
+        defaults.set(true, forKey: "organSeeded")
+        let dir = SoundCatalog.defaultLibraryRoot
+            .appendingPathComponent("Organ", isDirectory: true)
+            .appendingPathComponent("Tonewheel", isDirectory: true)
+        guard let _ = try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        else { return }
+        for (name, patch) in OrganFactory.presets {
+            let url = dir.appendingPathComponent("\(name).organ")
+            guard !catalog.entries.contains(where: { $0.path == url.path }),
+                  let data = try? OrganPreset(name: name, patch: patch).encode(),
+                  let _ = try? data.write(to: url) else { continue }
+            catalog.entries.append(CatalogEntry(name: name, version: "", category: .organ,
+                                                subcategory: OrganSubcategory.hammond.rawValue,
+                                                path: url.path, sizeBytes: Int64(data.count)))
+        }
+        try? catalog.save()
+    }
+
+    /// Organ layers: the patch per sound (path-keyed), like moogPatches.
+    @Published var organPatches: [URL: OrganPatch] = [:] {
+        didSet {
+            let dict = Dictionary(uniqueKeysWithValues: organPatches.map { ($0.key.path, $0.value) })
+            UserDefaults.standard.set(try? JSONEncoder().encode(dict), forKey: "organPatches")
+        }
+    }
+
+    /// The channel's organ patch: the saved edit, else the one the file loaded.
+    func organPatch(for channel: ChannelState) -> OrganPatch {
+        channel.entry.flatMap { organPatches[$0.url] } ?? player?.organPatch(id: channel.id) ?? .standard
+    }
+
+    /// Patch edit from the organ panel: live (held keys follow) + remembered.
+    func setOrganPatch(_ patch: OrganPatch, for channel: ChannelState) {
+        guard let entry = channel.entry else { return }
+        organPatches[entry.url] = patch
+        player?.setOrganPatch(patch, id: channel.id)
     }
 
     /// Moog layers: the patch per sound (path-keyed), same follow-the-sound
@@ -960,12 +1066,13 @@ final class PlayerModel: ObservableObject {
 
     /// The channel's patch: the saved edit, else the one the .moog file loaded.
     func moogPatch(for channel: ChannelState) -> MoogPatch {
-        moogPatches[channel.entry.url] ?? player?.moogPatch(id: channel.id) ?? .lead
+        channel.entry.flatMap { moogPatches[$0.url] } ?? player?.moogPatch(id: channel.id) ?? .lead
     }
 
     /// Patch edit from the moog panel: live + remembered per sound.
     func setMoogPatch(_ patch: MoogPatch, for channel: ChannelState) {
-        moogPatches[channel.entry.url] = patch
+        guard let entry = channel.entry else { return }
+        moogPatches[entry.url] = patch
         player?.setMoogPatch(patch, id: channel.id)
     }
 
@@ -973,9 +1080,22 @@ final class PlayerModel: ObservableObject {
     /// The FX is remembered per sound (path-keyed) so it follows the sound
     /// into any channel or scene.
     func setLayerFX(_ fx: PianoPlayer.LayerFX, for channel: ChannelState) {
-        layerFX[channel.entry.url] = fx
+        guard let entry = channel.entry else { return }
+        layerFX[entry.url] = fx
         player?.setLayerFX(fx, id: channel.id)
         applyDrawbars(fx, for: channel)
+    }
+
+    // MARK: - Key switches (SFZ articulations, e.g. organ percussion)
+
+    /// The channel's SFZ key-switch articulations (empty = none).
+    func keyswitches(for channel: ChannelState) -> [SfzKeyswitch] {
+        player?.layerKeyswitches(id: channel.id) ?? []
+    }
+
+    /// The channel's active key switch (played, chosen, or program default).
+    func activeKeyswitch(for channel: ChannelState) -> Int? {
+        player?.layerKeyswitch(id: channel.id)
     }
 
     // MARK: - Drawbars (gated SFZ organs)
@@ -996,12 +1116,13 @@ final class PlayerModel: ObservableObject {
 
     /// Move one drawbar (0…8) of a channel; persists with the sound's FX state.
     func setDrawbar(_ index: Int, position: Double, for channel: ChannelState) {
-        var fx = layerFX[channel.entry.url] ?? PianoPlayer.LayerFX()
+        guard let entry = channel.entry else { return }
+        var fx = layerFX[entry.url] ?? PianoPlayer.LayerFX()
         let ccs = drawbarCCs(for: channel)
         guard index < ccs.count else { return }
         if fx.drawbars.count < ccs.count { fx.drawbars += repeatElement(0, count: ccs.count - fx.drawbars.count) }
         fx.drawbars[index] = position
-        layerFX[channel.entry.url] = fx
+        layerFX[entry.url] = fx
         player?.setLayerGateValue(Int((position / 8) * 127), cc: ccs[index], id: channel.id)
     }
 
@@ -1011,7 +1132,7 @@ final class PlayerModel: ObservableObject {
     func initialDrawbars(for channel: ChannelState) -> [Double] {
         let ccs = drawbarCCs(for: channel)
         guard !ccs.isEmpty, let player else { return [] }
-        if let saved = layerFX[channel.entry.url]?.drawbars, saved.count == ccs.count {
+        if let entry = channel.entry, let saved = layerFX[entry.url]?.drawbars, saved.count == ccs.count {
             return saved
         }
         let defaults = ccs.map { Double(player.layerGateValue(cc: $0, id: channel.id)) / 127 * 8 }
@@ -1023,7 +1144,12 @@ final class PlayerModel: ObservableObject {
     /// Read just enough of a file for its identity — pianos are tens of MB.
     private func identity(of url: URL) -> (name: String, version: String)? {
         let ext = url.pathExtension.lowercased()
-        guard ["npno", "nsmp3", "nsmp4", "sfz", "sf2"].contains(ext) else { return nil }
+        guard ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "synth"].contains(ext) else { return nil }
+        if ext == "synth" {
+            guard let data = try? Data(contentsOf: url),
+                  let preset = try? SynthPreset.decode(from: data) else { return nil }
+            return (preset.name, "")
+        }
         if ext == "sfz" {
             guard !SfzParser.parseFile(url).regions.isEmpty else { return nil }
             return (url.deletingPathExtension().lastPathComponent, "")
@@ -1052,6 +1178,11 @@ final class PlayerModel: ObservableObject {
     /// Full header read (name/version/zones of the loaded sound).
     private func fullIdentity(of url: URL) -> (name: String, version: String, zones: Int)? {
         let fallback = url.deletingPathExtension().lastPathComponent
+        if url.pathExtension.lowercased() == "synth" {
+            guard let data = try? Data(contentsOf: url),
+                  let preset = try? SynthPreset.decode(from: data) else { return nil }
+            return (preset.name, "", 1)
+        }
         if url.pathExtension.lowercased() == "sfz" {
             let regions = SfzParser.parseFile(url).regions
             guard !regions.isEmpty else { return nil }
@@ -1120,7 +1251,7 @@ final class PlayerModel: ObservableObject {
                 at: root, includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
-            for case let file as URL in enumerator where ["npno", "nsmp3", "nsmp4", "sfz", "sf2"].contains(file.pathExtension.lowercased()) {
+            for case let file as URL in enumerator where ["npno", "nsmp3", "nsmp4", "sfz", "sf2", "synth"].contains(file.pathExtension.lowercased()) {
                 if seen.insert(file).inserted, let id = identity(of: file) {
                     entries.append(PianoEntry(url: file, name: id.name, version: id.version, folder: ""))
                 }
@@ -1128,9 +1259,10 @@ final class PlayerModel: ObservableObject {
         }
         entries.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         library = entries
-        // Drop channels whose sound vanished.
+        // Drop channels whose sound vanished; empty channels stay.
         channels = channels.filter { ch in
-            entries.contains(ch.entry) || FileManager.default.fileExists(atPath: ch.entry.url.path)
+            guard let entry = ch.entry else { return true }
+            return entries.contains(entry) || FileManager.default.fileExists(atPath: entry.url.path)
         }
         if channels.isEmpty, let first = entries.first { channels = [ChannelState(id: UUID(), entry: first)] }
         status = roots.isEmpty
@@ -1191,12 +1323,76 @@ final class PlayerModel: ObservableObject {
         syncLayers()
     }
 
+    /// Append an empty channel — a slot to author a sound into from the
+    /// create dialog (catalog sound, .moog preset, or NW2 synth config).
+    @discardableResult
+    func addEmptyChannel() -> ChannelState {
+        let channel = ChannelState(id: UUID(), entry: nil)
+        channels.append(channel)
+        selectedChannelID = channel.id
+        activeSceneID = nil
+        return channel
+    }
+
+    /// Put a sound file into a channel (empty or not), rebuilding the layer.
+    /// Used by the create dialog with freshly written scratch sounds.
+    func assign(_ entry: PianoEntry, to channel: ChannelState) {
+        guard let i = channels.firstIndex(where: { $0.id == channel.id }),
+              channels[i].entry != entry else { return }
+        channels[i].entry = entry
+        player?.removeLayer(id: channel.id)
+        activeSceneID = nil
+        syncLayers()
+    }
+
+    /// Whether a channel's sound is scene-local (scratch) rather than in the
+    /// catalog — the "Save to Library" affordance.
+    func isSceneLocal(_ channel: ChannelState) -> Bool {
+        guard let entry = channel.entry else { return false }
+        return catalogEntry(for: entry.url) == nil
+    }
+
+    /// Promote a scene-local sound into the managed library (copy + catalog
+    /// id), re-pointing the channel and its path-keyed state at the copy.
+    func promoteToLibrary(_ channel: ChannelState) {
+        guard let old = channel.entry, isSceneLocal(channel) else { return }
+        do {
+            let entry = try saveSoundToLibrary(at: old.url)
+            let newURL = URL(fileURLWithPath: entry.path)
+            // Re-key path-keyed state onto the library copy.
+            if let fx = layerFX[old.url] { layerFX[newURL] = fx }
+            if let gain = gains[old.url] { gains[newURL] = gain }
+            if let patch = moogPatches[old.url] { moogPatches[newURL] = patch }
+            if let patch = organPatches[old.url] { organPatches[newURL] = patch }
+            if muted.contains(old.url) { muted.insert(newURL) }
+            assign(pianoEntry(for: entry), to: channel)
+            status = "“\(entry.name)” saved to the \(entry.category.rawValue) library"
+        } catch {
+            status = "Save error: \(error.localizedDescription)"
+        }
+    }
+
+    /// Build a scene-local synth configuration from a decoded NW2 program's
+    /// slot: the sample reference (name hash) plus the slot's mapped FX.
+    /// nil when the slot isn't a sample slot or the sample isn't in the library.
+    func synthPreset(fromNw2 program: FwProgram, slot: String, name: String) -> SynthPreset? {
+        guard program.nw2SlotEnabled(slot) == true,
+              let src = program.nw2SlotSource(slot), src.isSample,
+              let hash = program.value("slot\(slot)Common.smpNameHash").map({ UInt32(truncatingIfNeeded: $0) }),
+              let sampleURL = resolveSample(hash: hash, name: "") else { return nil }
+        let fx = nw2LayerFX(program, slot: slot)
+        return SynthPreset(name: name,
+                           sample: SynthPreset.SampleRef(hash: hash,
+                                                         name: soundLibraryName(ofFile: sampleURL.lastPathComponent)),
+                           fx: fx)
+    }
+
     /// The catalog list a channel can step through (same category, panel order),
     /// plus its current index. Nil when the sound isn't in the catalog.
     func browseContext(for channel: ChannelState) -> (entries: [CatalogEntry], index: Int)? {
-        guard let entry = catalogEntry(for: channel.entry.url) else { return nil }
-        let list = catalog.entries(in: entry.category)
-        guard let index = list.firstIndex(where: { $0.id == entry.id }) else { return nil }
+        guard let entry = channel.entry, let catalogEntry = catalogEntry(for: entry.url) else { return nil }
+        let list = catalog.entries(in: catalogEntry.category)
+        guard let index = list.firstIndex(where: { $0.id == catalogEntry.id }) else { return nil }
         return (list, index)
     }
 
@@ -1219,7 +1415,8 @@ final class PlayerModel: ObservableObject {
     }
 
     func setGain(_ gain: Float, for channel: ChannelState) {
-        gains[channel.entry.url] = gain
+        guard let entry = channel.entry else { return }
+        gains[entry.url] = gain
         player?.setLayerGain(gain, id: channel.id)
     }
 
@@ -1231,7 +1428,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func toggleMute(_ channel: ChannelState) {
-        let url = channel.entry.url
+        guard let url = channel.entry?.url else { return }
         let isMuted = !muted.contains(url)
         if isMuted { muted.insert(url) } else { muted.remove(url) }
         player?.setLayerMuted(isMuted, id: channel.id)
@@ -1248,7 +1445,7 @@ final class PlayerModel: ObservableObject {
                 applyFX()
             }
             guard let player else { return }
-            let wanted = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0.entry) })
+            let wanted = Dictionary(uniqueKeysWithValues: channels.compactMap { ch in ch.entry.map { (ch.id, $0) } })
             let have = Set(player.layerIDs)
             for (id, entry) in wanted where !have.contains(id) {
                 // .sf2 loads into AUSampler by URL — never read into memory
@@ -1258,6 +1455,7 @@ final class PlayerModel: ObservableObject {
                 try addToPlayer(player, bytes: bytes, url: entry.url, id: id, gain: gains[entry.url] ?? defaultGain(for: entry.url))
                 player.setLayerFX(layerFX[entry.url] ?? PianoPlayer.LayerFX(), id: id)
                 if let patch = moogPatches[entry.url] { player.setMoogPatch(patch, id: id) }
+                if let patch = organPatches[entry.url] { player.setOrganPatch(patch, id: id) }
                 // Drawbar organ with no saved positions: seed the classic 888
                 // registration (program defaults may be all-silent).
                 if !player.layerGateCCs(id: id).isEmpty,
@@ -1291,8 +1489,80 @@ final class PlayerModel: ObservableObject {
         case "moog":
             let preset = try MoogPreset.decode(from: Data(bytes))
             player.addMoogLayer(id: id, gain: gain, patch: preset.patch)
+        case "organ":
+            let preset = try OrganPreset.decode(from: Data(bytes))
+            player.addOrganLayer(id: id, gain: gain, patch: organPatches[url] ?? preset.patch)
+        case "synth":
+            // A synth configuration: sample by hash/name + FX state. The
+            // resolved sample's bytes become the layer; the preset's FX is
+            // adopted as the sound's saved FX so panel edits follow it.
+            let preset = try SynthPreset.decode(from: Data(bytes))
+            guard let sample = resolveSample(hash: preset.sample.hash, name: preset.sample.name) else {
+                throw NSError(domain: "nordpiano", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Sample “\(preset.sample.name)” not found in the library"])
+            }
+            let sampleBytes = try [UInt8](Data(contentsOf: sample))
+            try player.addSampleLayer(bytes: sampleBytes, id: id, gain: gain)
+            if layerFX[url] == nil { layerFX[url] = preset.fx }
         default: try player.addSampleLayer(bytes: bytes, id: id, gain: gain)
         }
+    }
+
+    // MARK: - Created sounds (scene-local, scratch area)
+
+    /// Where created sounds live until promoted into the catalog: real files
+    /// (so channels, gains, FX and scenes key off their paths as usual) in a
+    /// folder the library panels don't show.
+    static var scratchDirectory: URL {
+        SoundCatalog.supportDirectory.appendingPathComponent("Scratch", isDirectory: true)
+    }
+
+    /// Resolve a sample reference (NW2 name hash and/or library name) to a
+    /// file: the catalog first, then the scanned library. nil = not here.
+    func resolveSample(hash: UInt32?, name: String) -> URL? {
+        func matches(_ fileName: String, path: String) -> Bool {
+            let libName = soundLibraryName(ofFile: fileName)
+            if let hash, soundId(libName) == hash { return true }
+            return hash == nil && libName == name
+        }
+        for entry in catalog.entries {
+            let url = URL(fileURLWithPath: entry.path)
+            guard ["nsmp3", "nsmp4"].contains(url.pathExtension.lowercased()),
+                  matches(url.lastPathComponent, path: entry.path) else { continue }
+            return url
+        }
+        for entry in library {
+            guard ["nsmp3", "nsmp4"].contains(entry.url.pathExtension.lowercased()),
+                  matches(entry.url.lastPathComponent, path: entry.url.path) else { continue }
+            return entry.url
+        }
+        return nil
+    }
+
+    /// Write a created sound into the scratch area (non-colliding name) and
+    /// return its URL — the channel entry for a scene-local sound.
+    @discardableResult
+    func writeScratchSound(_ data: Data, name: String, ext: String) throws -> URL {
+        let dir = Self.scratchDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var url = dir.appendingPathComponent("\(name).\(ext)")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appendingPathComponent("\(name) \(n).\(ext)")
+            n += 1
+        }
+        try data.write(to: url)
+        return url
+    }
+
+    /// Promote a scene-local (scratch) sound into the managed library: copy
+    /// into Library/<Category>/ and register it with a stable catalog id.
+    /// Returns the catalog entry the channel should point at afterwards.
+    @discardableResult
+    func saveSoundToLibrary(at url: URL) throws -> CatalogEntry {
+        let entry = try catalog.importFile(at: url, copy: true)
+        try? catalog.save()
+        return entry
     }
 
     private func refreshMarkers() {
@@ -1301,8 +1571,8 @@ final class PlayerModel: ObservableObject {
 
     private func updateHeader() {
         refreshMarkers()
-        guard let first = channels.sorted(by: { $0.entry.name < $1.entry.name }).first,
-              let info = fullIdentity(of: first.entry.url) else {
+        guard let first = channels.compactMap(\.entry).sorted(by: { $0.name < $1.name }).first,
+              let info = fullIdentity(of: first.url) else {
             pianoTitle = "No piano loaded"
             version = ""
             return
@@ -1310,7 +1580,7 @@ final class PlayerModel: ObservableObject {
         pianoTitle = info.name
         version = info.version
         status = channels.count > 1
-            ? "Layering \(channels.count) sounds — \(info.zones) zones in \(first.entry.name)"
+            ? "Layering \(channels.count) sounds — \(info.zones) zones in \(first.name)"
             : "Playing — \(info.zones) zones. MIDI in, built-in audio out."
     }
 
@@ -1352,6 +1622,7 @@ final class PlayerModel: ObservableObject {
             try addToPlayer(player, bytes: bytes, url: url, id: id, gain: defaultGain(for: url))
             player.setLayerFX(layerFX[url] ?? PianoPlayer.LayerFX(), id: id)
             if let patch = moogPatches[url] { player.setMoogPatch(patch, id: id) }
+            if let patch = organPatches[url] { player.setOrganPatch(patch, id: id) }
         } catch {
             status = "Error: \(error)"
             return

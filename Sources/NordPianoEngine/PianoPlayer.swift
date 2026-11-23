@@ -5,6 +5,7 @@ import AVFAudio
 import AudioToolbox
 import NordPianoCore
 import NordMoog
+import NordTonewheel
 
 /// Real-time piano voice: one decoded stroke being played.
 /// Live controller positions (each 0…1) that drive program morphs.
@@ -80,13 +81,16 @@ enum LayerSource {
     case sample(bytes: [UInt8], zones: [NsmpZone])
     /// SFZ: parsed regions + the .sfz file's directory (sample paths are relative),
     /// plus the <control> CC defaults (initial controller state, 0…127).
-    case sfz(regions: [SfzRegion], directory: URL, controlDefaults: [Int: Int])
+    case sfz(program: SfzProgram, directory: URL)
     /// SF2/DLS: no decoding of our own — an AVAudioUnitSampler in the channel's
     /// graph position loads the bank; notes are forwarded as MIDI messages.
     case soundFont(url: URL)
     /// Moog-style mono lead voice (NordMoog module): synthesized live in the
     /// channel's render callback, no samples involved.
     case moog
+    /// Modeled tonewheel organ (NordTonewheel module): 91 wheels, drawbars,
+    /// percussion, scanner and Leslie, synthesized in the render callback.
+    case organ
 }
 
 struct Layer {
@@ -98,11 +102,14 @@ struct Layer {
     /// Sample strokes decoded so far (keyed by global id); `sampleDecoded` marks the
     /// whole-file decode having run (a stroke may legitimately be absent).
     var sampleCache: [Int: CachedStroke] = [:]
+    /// SFZ strokes keyed by sample file + loop settings: organ programs reuse
+    /// one WAV across many regions (HamOrg: 3661 regions, 549 files).
+    var sfzCache: [String: CachedStroke] = [:]
     var sampleDecoded = false
 
     /// The SFZ <control> CC defaults ([:] for pianos and Nord samples).
     var controlDefaultsIfSfz: [Int: Int] {
-        if case .sfz(_, _, let defaults) = source { return defaults }
+        if case .sfz(let program, _) = source { return program.controlDefaults }
         return [:]
     }
 }
@@ -154,6 +161,8 @@ private final class Channel {
     /// MIDI CC state for SFZ region gates (drawbar positions), 0…127.
     /// Seeded from the program's <control> defaults; set via setLayerGateValue.
     var ccState: [Int: Int] = [:]
+    /// SFZ key switch: the last switch key pressed (nil = program default).
+    var keyswitch: Int?
     /// Chorus (ensemble) state: stereo modulated-delay ring buffers (~93 ms),
     /// write cursor and LFO phase (advanced per frame when the chorus is on).
     var chorusL = [Float](repeating: 0, count: 8192)
@@ -169,9 +178,13 @@ private final class Channel {
     /// renders internally, so they don't appear in `voices`).
     var soundingNotes: Set<Int> = []
     /// Moog layers: the live mono voice rendered by the source node.
-    var moog: MoogVoice?
+    var moog: MoogSynth?
     /// Notes sounding in the moog voice (keyboard markers).
     var moogNotes: Set<Int> = []
+    /// Organ layers: the tonewheel organ rendered by the source node.
+    var organ: TonewheelOrgan?
+    /// Keys held on the organ (physical notes, for note-off and markers).
+    var organNotes: Set<Int> = []
 
     init(id: UUID, fx: PianoPlayer.LayerFX) {
         self.id = id
@@ -231,6 +244,8 @@ public final class PianoPlayer {
 
     /// FX settings for layers that have no channel yet (engine not started).
     private var pendingFX: [UUID: LayerFX] = [:]
+    /// Organ patches for layers whose channel isn't attached yet.
+    private var pendingOrganPatch: [UUID: OrganPatch] = [:]
 
     private var filterUnit: AVAudioUnit?
     private var compUnit: AVAudioUnit?
@@ -338,6 +353,15 @@ public final class PianoPlayer {
         /// Pitch-wheel range in semitones, up and down (0 = wheel ignored).
         public var bendUp: Int = 2
         public var bendDown: Int = 2
+        /// Mod-wheel (CC1) tremolo for this layer: depth multiplier 0…2
+        /// (1 = full wheel swings the level all the way down; 2 = that depth is
+        /// reached at half wheel) and rate in Hz. SoundFont layers get the CC1
+        /// value scaled by the depth instead (the bank decides what it does).
+        public var wheelTremDepth: Double = 1
+        /// SFZ key switch chosen in the panel (nil = program default) — e.g.
+        /// the HamOrg percussion type.
+        public var keyswitch: Int? = nil
+        public var wheelTremHz: Double = 5
         /// Layer ignores the sustain pedal (Nord per-layer sustain switch off).
         public var ignoresSustain = false
         /// Keyboard zone: the layer only plays notes keyLow…keyHigh.
@@ -364,7 +388,7 @@ public final class PianoPlayer {
 
         /// True when the program gives the mod wheel its own job, so the
         /// global CC1 tremolo stays off for this channel.
-        var wheelMorphed: Bool {
+        public var wheelMorphed: Bool {
             wheelToCutoff != 0 || wheelToLevel != 0 || vibMode == SynthVibratoMode.wheel.rawValue
         }
 
@@ -435,6 +459,9 @@ public final class PianoPlayer {
             vibDelay = try get(.vibDelay, fresh.vibDelay)
             bendUp = try get(.bendUp, fresh.bendUp)
             bendDown = try get(.bendDown, fresh.bendDown)
+            wheelTremDepth = try get(.wheelTremDepth, fresh.wheelTremDepth)
+            keyswitch = try c.decodeIfPresent(Int.self, forKey: .keyswitch)
+            wheelTremHz = try get(.wheelTremHz, fresh.wheelTremHz)
             ignoresSustain = try get(.ignoresSustain, fresh.ignoresSustain)
             keyLow = try get(.keyLow, fresh.keyLow)
             keyHigh = try get(.keyHigh, fresh.keyHigh)
@@ -599,9 +626,7 @@ public final class PianoPlayer {
         guard !program.regions.isEmpty else { throw SfzError.noRegions }
         lock.lock()
         layers.append(Layer(id: id, gain: gain,
-                            source: .sfz(regions: program.regions,
-                                         directory: url.deletingLastPathComponent(),
-                                         controlDefaults: program.controlDefaults)))
+                            source: .sfz(program: program, directory: url.deletingLastPathComponent())))
         let idx = layers.count - 1
         lock.unlock()
         if engine.isRunning { attachChannel(id: id) }
@@ -651,6 +676,37 @@ public final class PianoPlayer {
         lock.unlock()
     }
 
+    /// Add a tonewheel organ (NordTonewheel) to the layered mix; returns its
+    /// index. Synthesized live like the moog — nothing to decode.
+    @discardableResult
+    public func addOrganLayer(id: UUID, gain: Float = 1, patch: OrganPatch = .standard) -> Int {
+        lock.lock()
+        layers.append(Layer(id: id, gain: gain, source: .organ))
+        pendingOrganPatch[id] = patch
+        let idx = layers.count - 1
+        lock.unlock()
+        if engine.isRunning { attachChannel(id: id) }
+        lock.lock()
+        channels[id]?.organ?.patch = patch
+        lock.unlock()
+        return idx
+    }
+
+    /// Replace an organ layer's patch (preset load or panel edit) — applies
+    /// to held keys immediately, like pulling a drawbar on the real organ.
+    public func setOrganPatch(_ patch: OrganPatch, id: UUID) {
+        lock.lock()
+        pendingOrganPatch[id] = patch
+        channels[id]?.organ?.patch = patch
+        lock.unlock()
+    }
+
+    /// The organ's current patch, if the layer is an organ layer.
+    public func organPatch(id: UUID) -> OrganPatch? {
+        lock.lock(); defer { lock.unlock() }
+        return channels[id]?.organ?.patch ?? pendingOrganPatch[id]
+    }
+
     /// The moog voice's current patch, if the layer is a moog layer.
     public func moogPatch(id: UUID) -> MoogPatch? {
         lock.lock(); defer { lock.unlock() }
@@ -692,14 +748,15 @@ public final class PianoPlayer {
                 }
             case .sample(let bytes, _):
                 _ = self.cachedOrDecodeSample(layer, bytes: bytes)
-            case .sfz(let regions, let directory, _):
+            case .sfz(let program, let directory):
+                let regions = program.regions
                 for index in regions.indices {
                     _ = self.cachedOrDecodeSfz(layer, region: regions[index],
                                                index: index, directory: directory)
                 }
             case .soundFont:
                 break // the sampler loads its own bank; nothing to pre-decode
-            case .moog:
+            case .moog, .organ:
                 break // synthesized live; nothing to pre-decode
             }
         }
@@ -715,11 +772,11 @@ public final class PianoPlayer {
                 return zones.map { $0.rootNote + Nsp.rootOffset }
             case .sample(_, let zones):
                 return zones.map(\.rootKey)
-            case .sfz(let regions, _, _):
-                return regions.map(\.rootKey)
+            case .sfz(let program, _):
+                return program.regions.map(\.rootKey)
             case .soundFont:
                 return []
-            case .moog:
+            case .moog, .organ:
                 return []
             }
         }
@@ -747,6 +804,8 @@ public final class PianoPlayer {
         if let i = layers.firstIndex(where: { $0.id == id }) { layers[i].muted = muted }
         if muted, let channel = channels[id] {
             channel.voices.removeAll()
+            channel.organ?.allNotesOff()
+            channel.organNotes.removeAll()
             channel.sampler?.sendController(123, withValue: 0, onChannel: 0) // all notes off
             channel.soundingNotes.removeAll()
         }
@@ -755,6 +814,14 @@ public final class PianoPlayer {
 
 
     // MARK: - Engine + FX chain (source → low-pass → compressor → reverb → mixer)
+
+    /// Stop the audio engine and release its output unit now, without waiting
+    /// for deinit (a player kept alive by a pending callback would otherwise
+    /// hold an IO unit open — short-lived players, e.g. in tests, pile up).
+    public func stop() {
+        stopRecording()
+        engine.stop()
+    }
 
     public func start() throws {
         outRate = engine.outputNode.inputFormat(forBus: 0).sampleRate
@@ -868,9 +935,12 @@ public final class PianoPlayer {
             return nil
         }()
         let isMoog = layerSource.map { if case .moog = $0 { return true }; return false } ?? false
+        let isOrgan = layerSource.map { if case .organ = $0 { return true }; return false } ?? false
+        let organPatch = pendingOrganPatch[id] ?? .standard
         let layerGain = layers.first(where: { $0.id == id })?.gain ?? 1
         lock.unlock()
-        if isMoog { channel.moog = MoogVoice(sampleRate: outRate) }
+        if isMoog { channel.moog = MoogSynth(sampleRate: outRate) }
+        if isOrgan { channel.organ = TonewheelOrgan(patch: organPatch, sampleRate: outRate) }
         if let url = soundFontURL {
             let sampler = AVAudioUnitSampler()
             engine.attach(sampler)
@@ -946,14 +1016,34 @@ public final class PianoPlayer {
 
     // MARK: - SFZ gates (drawbars)
 
-    /// Sorted CC numbers this layer's SFZ regions gate on — the drawbar
-    /// controllers of an organ program (empty for pianos, Nord samples, and
-    /// gate-less SFZ programs).
+    /// Sorted drawbar controller numbers of this layer's SFZ program (labelled
+    /// "Drawbar" in <control>, else every gate/crossfade CC) — empty for
+    /// pianos, Nord samples and controller-less SFZ programs.
     public func layerGateCCs(id: UUID) -> [Int] {
         lock.lock(); defer { lock.unlock() }
         guard let layer = layers.first(where: { $0.id == id }),
-              case .sfz(let regions, _, _) = layer.source else { return [] }
-        return Array(Set(regions.compactMap(\.gateCC))).sorted()
+              case .sfz(let program, _) = layer.source else { return [] }
+        return program.drawbarCCs
+    }
+
+    /// The layer's SFZ key-switch articulations (e.g. organ percussion
+    /// types) — empty when the program has none.
+    public func layerKeyswitches(id: UUID) -> [SfzKeyswitch] {
+        lock.lock(); defer { lock.unlock() }
+        guard let layer = layers.first(where: { $0.id == id }),
+              case .sfz(let program, _) = layer.source else { return [] }
+        return program.keyswitches
+    }
+
+    /// The active key switch: the last switch key played, else the one
+    /// chosen in the panel (LayerFX.keyswitch), else the program default.
+    public func layerKeyswitch(id: UUID) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard let layer = layers.first(where: { $0.id == id }),
+              case .sfz(let program, _) = layer.source else { return nil }
+        let ch = channels[id]
+        let fx = ch?.fx ?? pendingFX[id]
+        return ch?.keyswitch ?? fx?.keyswitch ?? program.defaultKeyswitch
     }
 
     /// Current gate value (0…127) for a controller: the channel state if set,
@@ -984,8 +1074,11 @@ public final class PianoPlayer {
         lock.lock()
         pendingFX[id] = fx
         if let channel = channels[id] {
+            let depthChanged = channel.fx.wheelTremDepth != fx.wheelTremDepth
+            if channel.fx.keyswitch != fx.keyswitch { channel.keyswitch = nil } // panel choice wins
             channel.fx = fx
             applyChannelFX(channel)
+            if depthChanged && tremoloDepth > 0 { sendScaledModWheel(channel) }
         }
         lock.unlock()
     }
@@ -1345,10 +1438,21 @@ public final class PianoPlayer {
                 soundFontPlayed = true
                 continue
             }
+            if case .organ = layer.source {
+                lock.lock()
+                let channel = channel(for: layer)
+                if channel.organ == nil {
+                    channel.organ = TonewheelOrgan(patch: pendingOrganPatch[layer.id] ?? .standard, sampleRate: outRate)
+                }
+                channel.organNotes.insert(note)
+                channel.organ?.noteOn(note: note + fx.octaveShift, velocity: velocity)
+                lock.unlock()
+                continue
+            }
             if case .moog = layer.source {
                 lock.lock()
                 let channel = channel(for: layer)
-                if channel.moog == nil { channel.moog = MoogVoice(sampleRate: outRate) }
+                if channel.moog == nil { channel.moog = MoogSynth(sampleRate: outRate) }
                 channel.moogNotes.insert(note)
                 // Transpose (the panel's TRANSP knob); the key tracked for
                 // note-off stays the physical one.
@@ -1499,6 +1603,21 @@ public final class PianoPlayer {
                 v.env = 0
                 v.attackStep = Float(1 / (attackSec * outRate))
             }
+            // The region's own amp envelope (SFZ ampeg_*) — e.g. organ
+            // percussion: instant attack, decay to silence while held.
+            if let env = picked.ampeg {
+                if let a = env.attack, a > 0.001 {
+                    v.env = 0
+                    v.attackStep = Float(1 / (a * outRate))
+                }
+                let sus = env.sustain ?? 1
+                if sus < 1 {
+                    v.ampSus = Float(max(0, sus))
+                    // SFZ decay = time to reach sustain; treat it as ~−60 dB.
+                    let decay = max(0.005, env.decay ?? 0)
+                    v.ampDecayCoef = Float(exp(-6.9 / (decay * outRate)))
+                }
+            }
             // Decay toward sustain while held (Nord synth amp envelope).
             if fx.ampSustain < 1 {
                 v.ampSus = Float(max(0, fx.ampSustain))
@@ -1575,6 +1694,12 @@ public final class PianoPlayer {
             if let sampler = channel.sampler {
                 sampler.stopNote(UInt8(clamping: note), onChannel: 0)
                 soundFontChanged = channel.soundingNotes.remove(note) != nil || soundFontChanged
+            }
+            if channel.organ != nil {
+                if channel.organNotes.remove(note) != nil {
+                    channel.organ?.noteOff(note: note + channel.fx.octaveShift)
+                }
+                continue
             }
             if channel.moog != nil {
                 if channel.moogNotes.remove(note) != nil {
@@ -1670,9 +1795,16 @@ public final class PianoPlayer {
     public func modWheel(_ value: Int) {
         lock.lock()
         tremoloDepth = Float(value) / 127
-        let cc = UInt8(clamping: value)
-        for channel in channels.values { channel.sampler?.sendController(1, withValue: cc, onChannel: 0) }
+        for channel in channels.values { sendScaledModWheel(channel) }
         lock.unlock()
+    }
+
+    /// Forward the current mod wheel to a SoundFont layer, scaled by the
+    /// layer's tremolo depth (0…2). Caller holds `lock`.
+    private func sendScaledModWheel(_ channel: Channel) {
+        guard let sampler = channel.sampler else { return }
+        let scaled = Double(tremoloDepth) * 127 * max(0, channel.fx.wheelTremDepth)
+        sampler.sendController(1, withValue: UInt8(clamping: Int(min(127, scaled.rounded()))), onChannel: 0)
     }
 
     /// Channel aftertouch, 0…127 → morph source 0…1 (also forwarded to samplers).
@@ -1701,6 +1833,7 @@ public final class PianoPlayer {
             all.formUnion(ch.voices.map(\.note))
             all.formUnion(ch.soundingNotes)
             all.formUnion(ch.moogNotes)
+            all.formUnion(ch.organNotes)
         }
         let changed = all != lastSounding
         if changed { lastSounding = all }
@@ -1749,7 +1882,15 @@ public final class PianoPlayer {
     /// cents, a per-region gain scale (SFZ `volume`), one-shot behavior, and
     /// velocity tracking (1 = full touch response, 0 = organ-style fixed level).
     private typealias Pick = (stroke: CachedStroke, rootKey: Int, cents: Int,
-                              gainScale: Float, oneShot: Bool, velTrack: Double)
+                              gainScale: Float, oneShot: Bool, velTrack: Double,
+                              ampeg: SfzAmpEnvelope?)
+
+    /// A region's own amp envelope (`ampeg_*`), when it sets one.
+    struct SfzAmpEnvelope {
+        var attack: Double?
+        var decay: Double?
+        var sustain: Double? // 0…1
+    }
 
     /// All strokes matching a note/velocity. Pianos and Nord samples have exactly
     /// one zone per key/velocity; SFZ regions layer — every match plays.
@@ -1759,30 +1900,52 @@ public final class PianoPlayer {
             guard let key = pianoKey(zones, midi: note),
                   let stroke = strokeFor(dir, zone: key.zone, velocity: velocity) else { return [] }
             return [(cachedOrDecodePiano(layer, stroke, bytes: bytes, dir: dir),
-                     zones[key.zone].rootNote + Nsp.rootOffset, 0, 1, false, 1)]
+                     zones[key.zone].rootNote + Nsp.rootOffset, 0, 1, false, 1, nil)]
         case .sample(let bytes, let zones):
             guard let zone = nsmpZone(for: note, velocity: velocity, in: zones) else { return [] }
             let strokes = cachedOrDecodeSample(layer, bytes: bytes)
             guard let stroke = strokes[zone.globalID] else { return [] }
-            return [(stroke, zone.rootKey, 0, 1, zone.zoneIsOneShot != 0, 1)]
-        case .sfz(let regions, let directory, _):
+            return [(stroke, zone.rootKey, 0, 1, zone.zoneIsOneShot != 0, 1, nil)]
+        case .sfz(let program, let directory):
+            let regions = program.regions
+            // Key switch: a switch key selects an articulation and plays nothing.
+            if regions.contains(where: { $0.isKeyswitch(note) }) {
+                lock.lock(); channel(for: layer).keyswitch = note; lock.unlock()
+                return []
+            }
             lock.lock()
-            let ccState = channels[layer.id]?.ccState ?? layer.controlDefaultsIfSfz
+            let ch = channels[layer.id]
+            let ccState = ch?.ccState ?? layer.controlDefaultsIfSfz
+            let keyswitch = ch?.keyswitch ?? (ch?.fx ?? pendingFX[layer.id])?.keyswitch
+            // trigger=first/legato: is another key already sounding on this layer?
+            let otherHeld = ch?.voices.contains { $0.note != note && !$0.releasing } ?? false
             lock.unlock()
             return regions.indices.compactMap { index in
                 let region = regions[index]
-                guard region.matches(note: note, velocity: velocity) else { return nil }
-                if let cc = region.gateCC, !region.gatePasses(ccValue: ccState[cc] ?? 0) { return nil }
-                guard let stroke = cachedOrDecodeSfz(layer, region: region, index: index,
+                guard region.matches(note: note, velocity: velocity),
+                      region.gatesPass(ccState),
+                      region.keyswitchPasses(keyswitch) else { return nil }
+                switch region.trigger {
+                case .attack: break
+                case .first: if otherHeld { return nil }
+                case .legato: if !otherHeld { return nil }
+                }
+                let xfade = region.crossfadeGain(ccState)
+                guard xfade > 0.0001,
+                      let stroke = cachedOrDecodeSfz(layer, region: region, index: index,
                                                      directory: directory) else { return nil }
+                let env: SfzAmpEnvelope? = region.ampegAttack == nil && region.ampegDecay == nil
+                    && region.ampegSustain == nil ? nil
+                    : SfzAmpEnvelope(attack: region.ampegAttack, decay: region.ampegDecay,
+                                     sustain: region.ampegSustain.map { $0 / 100 })
                 return (stroke, region.rootKey, region.tuneCents,
-                        Float(pow(10, region.volumeDb / 20)), region.oneShot,
-                        region.ampVelTrack / 100)
+                        Float(pow(10, region.volumeDb / 20) * xfade), region.oneShot,
+                        region.ampVelTrack / 100, env)
             }
         case .soundFont:
             return [] // the channel's sampler handles its own notes
-        case .moog:
-            return [] // the channel's moog voice handles its own notes
+        case .moog, .organ:
+            return [] // the channel's synth voice handles its own notes
         }
     }
 
@@ -1793,7 +1956,10 @@ public final class PianoPlayer {
     /// rest of the program still plays).
     private func cachedOrDecodeSfz(_ layer: Layer, region: SfzRegion, index: Int,
                                    directory: URL) -> CachedStroke? {
-        lock.lock(); let cached = layer.sampleCache[index]; lock.unlock()
+        let cacheKey = "\(region.sample)|\(region.loopMode.rawValue)|\(region.loopStart ?? -1)|\(region.loopEnd ?? -1)"
+        lock.lock()
+        let cached = layers.first(where: { $0.id == layer.id })?.sfzCache[cacheKey]
+        lock.unlock()
         if let cached { return cached }
         // SFZ sample paths are often Windows-style; normalize for macOS.
         let relative = region.sample.replacingOccurrences(of: "\\", with: "/")
@@ -1825,7 +1991,7 @@ public final class PianoPlayer {
                                   loop: loop, decayDbPerSecond: 0)
         lock.lock()
         if let i = layers.firstIndex(where: { $0.id == layer.id }) {
-            layers[i].sampleCache[index] = stroke
+            layers[i].sfzCache[cacheKey] = stroke
         }
         lock.unlock()
         return stroke
@@ -1900,12 +2066,23 @@ public final class PianoPlayer {
         let morph = MorphSources(wheel: tremoloDepth, aftertouch: aftertouchValue,
                                  pedal: controlPedalValue)
         let mod = fillModulation(channel, fx: fx, morph: morph, frames: frames)
-        if let moog = channel.moog {
+        if let organ = channel.organ {
+            // Organ layer: renders stereo (Leslie); the mod wheel past
+            // halfway switches the rotors to FAST. Pitch bend doesn't apply
+            // (a tonewheel generator can't bend).
+            organ.modWheel = Double(morph.wheel)
+            organ.render(left: outL, right: outR, frames: frames)
+            let gain = (layers.first(where: { $0.id == channelID })?.gain ?? 1) * master
+            for frame in 0..<frames {
+                outL[frame] *= gain
+                outR[frame] *= gain
+            }
+        } else if let moog = channel.moog {
             // Moog layer: pitch wheel and mod wheel (→ vibrato) land here; the
             // voice renders mono into L, copied to R. The FX strip, chorus and
             // pan below still apply downstream.
             moog.bendSemis = Double(bendSemis)
-            moog.vibratoSemis = Double(morph.wheel) * 0.5
+            moog.vibratoSemis = Double(morph.wheel) * max(0, moog.patch.vibratoDepthSemis)
             let gain = (layers.first(where: { $0.id == channelID })?.gain ?? 1) * master
             moog.render(into: UnsafeMutableBufferPointer(start: outL, count: frames), frames: frames)
             for frame in 0..<frames {
@@ -1954,6 +2131,7 @@ public final class PianoPlayer {
             all.formUnion(ch.voices.map(\.note))
             all.formUnion(ch.soundingNotes)
             all.formUnion(ch.moogNotes)
+            all.formUnion(ch.organNotes)
         }
         let changed = all != lastSounding
         if changed { lastSounding = all }
@@ -1975,7 +2153,7 @@ public final class PianoPlayer {
                            filter: channel.modFilter, capacity: Channel.modCapacity)
         let n = min(frames, Channel.modCapacity)
         // The classic CC1 tremolo stays off when the program gives the wheel a job.
-        let trem = fx.wheelMorphed ? 0 : tremoloDepth
+        let trem = fx.wheelMorphed ? 0 : min(1, tremoloDepth * Float(max(0, fx.wheelTremDepth)))
         let lfoDepth = Float(max(0, fx.lfoDepth))
         let dest = SynthLfoDest(rawValue: fx.lfoDest) ?? .amp
         let shape = SynthLfoShape(rawValue: fx.lfoShape) ?? .triangle
@@ -1995,7 +2173,7 @@ public final class PianoPlayer {
             mod.vibratoDelayFrames = Float(max(0, fx.vibDelay) * outRate)
         }
         guard mod.ampActive || mod.pitchActive || mod.filterActive || mod.vibratoActive else { return mod }
-        let tremStep = 5 / outRate
+        let tremStep = min(20, max(0.1, fx.wheelTremHz)) / outRate
         let lfoStep = SynthCurves.lfoHz(fx.lfoRate) / outRate
         let vibStep = SynthCurves.vibratoHz(fx.vibRate) / outRate
         let twoPi = 2 * Double.pi

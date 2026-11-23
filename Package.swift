@@ -7,9 +7,10 @@ let package = Package(
     targets: [
         .target(name: "NordPianoCore"),
         .target(name: "NordMoog"),
+        .target(name: "NordTonewheel"),
         .target(
             name: "NordPianoEngine",
-            dependencies: ["NordPianoCore", "NordMoog"]
+            dependencies: ["NordPianoCore", "NordMoog", "NordTonewheel"]
         ),
         .executableTarget(
             name: "nordpiano",
@@ -21,11 +22,15 @@ let package = Package(
         ),
         .testTarget(
             name: "NordPianoCoreTests",
-            dependencies: ["NordPianoCore", "NordPianoEngine"]
+            dependencies: ["NordPianoCore", "NordPianoEngine", "NordTonewheel"]
         ),
         .testTarget(
             name: "NordMoogTests",
             dependencies: ["NordMoog"]
+        ),
+        .testTarget(
+            name: "NordTonewheelTests",
+            dependencies: ["NordTonewheel"]
         ),
     ]
 )

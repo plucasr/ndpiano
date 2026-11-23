@@ -1,6 +1,7 @@
 import XCTest
 @testable import NordPianoCore
 @testable import NordPianoEngine
+import NordTonewheel
 
 /// Slot bookkeeping on PianoPlayer, headless (no engine.start()): add/remove,
 /// order, replace-in-place, gain/mute/FX keyed by slot UUID. The audio path
@@ -114,5 +115,22 @@ final class LayerFXCodableTests: XCTestCase {
         fx.lfoRate = 0.9
         let data = try JSONEncoder().encode(fx)
         XCTAssertEqual(try JSONDecoder().decode(PianoPlayer.LayerFX.self, from: data), fx)
+    }
+
+    /// Organ layers keep their patch before the channel is attached (headless)
+    /// and take edits; the catalog files them under organ › hammond.
+    func testOrganLayerHoldsPatchHeadless() {
+        let player = PianoPlayer(midiInput: false)
+        let id = UUID()
+        var patch = OrganPatch()
+        patch.drawbars = [8, 3, 8, 0, 0, 0, 0, 0, 0]
+        player.addOrganLayer(id: id, patch: patch)
+        XCTAssertEqual(player.layerIDs, [id])
+        XCTAssertEqual(player.organPatch(id: id)?.registration, "838000000")
+        patch.percussionOn = true
+        player.setOrganPatch(patch, id: id)
+        XCTAssertEqual(player.organPatch(id: id)?.percussionOn, true)
+        XCTAssertEqual(player.layerGateCCs(id: id), [], "no SFZ drawbar CCs for the organ engine")
+        XCTAssertEqual(SoundClassifier.category(ext: "organ", name: "Jazz Perc 888"), .organ)
     }
 }

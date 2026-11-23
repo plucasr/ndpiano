@@ -157,3 +157,58 @@ extension MoogVoiceTests {
                        "vibrato must not move the average pitch much")
     }
 }
+
+extension MoogVoiceTests {
+    /// Osc 2's semitone interval: +12 alone doubles the pitch.
+    func testOsc2SemisShiftsPitch() {
+        var p = MoogPatch()
+        p.osc1Level = 0
+        p.osc3Level = 0
+        p.osc2DetuneCents = 0
+        p.cutoffHz = 12_000
+        p.filterEnvOctaves = 0
+        p.glideSeconds = 0
+        let plain = MoogVoice(patch: p)
+        plain.noteOn(note: 57, velocity: 100)
+        let base = crossingsPerTake(render(plain, seconds: 0.5))
+        p.osc2Semis = 12
+        let up = MoogVoice(patch: p)
+        up.noteOn(note: 57, velocity: 100)
+        XCTAssertEqual(Double(crossingsPerTake(render(up, seconds: 0.5))) / Double(base), 2, accuracy: 0.05)
+    }
+
+    private func crossingsPerTake(_ samples: [Float]) -> Int {
+        var n = 0, prev: Float = 0
+        for s in samples.dropFirst(2400) { if prev <= 0 && s > 0 { n += 1 }; prev = s }
+        return n
+    }
+
+    /// The lead presets sit within a comfortable loudness window of each
+    /// other (switching presets mid-set shouldn't jump ±10 dB) and never
+    /// clip hard, low or high on the keyboard.
+    func testLeadPresetsAreLevelMatched() {
+        let leads = ["Mini Lead", "Prog Lead", "Square Lead", "Fat Saw Lead", "Fifths Lead",
+                     "Octave Stack", "Screamer", "Nasal Pulse", "Soft Sine Lead", "Brass Lead",
+                     "Portamento Lead", "Squelch Lead", "Bright Unison", "Breathy Lead", "Hollow Square"]
+        var levels: [String: Double] = [:]
+        for name in leads {
+            guard let patch = MoogFactory.presets.first(where: { $0.name == name })?.patch else {
+                XCTFail("missing \(name)"); continue
+            }
+            var total = 0.0
+            for note in [55, 67, 79] {
+                let v = MoogVoice(patch: patch)
+                v.noteOn(note: note, velocity: 100)
+                let audio = render(v, seconds: 0.8)
+                XCTAssertLessThan(audio.map(abs).max() ?? 0, 1.5, "\(name) @\(note) clips")
+                total += rms(Array(audio.dropFirst(4800)))
+            }
+            levels[name] = 20 * log10(total / 3)
+        }
+        let ref = levels["Mini Lead"] ?? 0
+        for (name, db) in levels.sorted(by: { $0.key < $1.key }) {
+            print(String(format: "  %-16@ %+.1f dB vs Mini Lead", name as NSString, db - ref))
+            XCTAssertEqual(db, ref, accuracy: 9, "\(name) level")
+        }
+    }
+}
