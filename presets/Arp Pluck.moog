@@ -1,0 +1,25 @@
+{
+  "name": "Arp Pluck",
+  "version": 1,
+  "patch": {
+    "ampAttack": 0.002,
+    "ampDecay": 0.22,
+    "ampRelease": 0.08,
+    "ampSustain": 0.25,
+    "cutoffHz": 700,
+    "filterAttack": 0.001,
+    "filterDecay": 0.14,
+    "filterEnvOctaves": 3,
+    "filterSustain": 0.1,
+    "glideSeconds": 0,
+    "keyTrack": 0.6,
+    "osc2DetuneCents": 5,
+    "osc3DetuneCents": -5,
+    "osc3Level": 0.4,
+    "resonance": 0.35
+  },
+  "fx": {
+    "arpOn": true,
+    "arpOctaves": 2
+  }
+}

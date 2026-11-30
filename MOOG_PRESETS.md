@@ -28,6 +28,14 @@ Two authoring shortcuts are supported (see `MoogPreset.decode` in
 - **Every parameter is optional** — any missing key falls back to the default
   patch value (a sensible mono lead). You only need to write the keys you
   care about; partial presets stay valid.
+- **An optional `fx` block** carries channel-strip state (the same `LayerFX`
+  JSON as `.synth` configurations — arpeggiator, chorus, delay, reverb…).
+  It's adopted when the sound is loaded and you have no saved panel state for
+  it yet, so a preset can arrive with its arp or reverb already on:
+
+```json
+{ "name": "Arp Pluck", "patch": { … }, "fx": { "arpOn": true, "arpOctaves": 2 } }
+```
 
 So a minimal valid preset is just:
 
@@ -49,6 +57,7 @@ tables to translate. Source of truth: `Sources/NordMoog/MoogPatch.swift`.
 | `osc3Pulse` | bool | — | `false` | same |
 | `osc2DetuneCents` | number | −1200…1200 | `6` | osc 1 is the reference pitch |
 | `osc3DetuneCents` | number | −1200…1200 | `−6` | −1200 = one octave down |
+| `osc2Semis` | int | −24…24 | `0` | interval in semitones (fifths, octaves), on top of detune |
 | `osc3Octave` | int | −1…1 | `0` | −1 = classic "3rd osc as sub" |
 | `pulseWidth` | number | 0.1…0.9 | `0.5` | applies to all pulse waves |
 
@@ -74,14 +83,16 @@ tables to translate. Source of truth: `Sources/NordMoog/MoogPatch.swift`.
 
 | Key | Range | Default |
 |---|---|---|
-| `filterAttack` | 0…2 | 0.005 |
-| `filterDecay` | 0…2 | 0.15 |
+| `filterAttack` | 0…10 | 0.005 |
+| `filterDecay` | 0…5 | 0.15 |
 | `filterSustain` | 0…1 | 0.4 |
-| `filterRelease` | 0…2 | 0.1 |
-| `ampAttack` | 0…2 | 0.003 |
-| `ampDecay` | 0…2 | 0.2 |
+| `filterRelease` | 0…10 | 0.1 |
+| `ampAttack` | 0…10 | 0.003 |
+| `ampDecay` | 0…5 | 0.2 |
 | `ampSustain` | 0…1 | 1 |
-| `ampRelease` | 0…2 | 0.15 |
+| `ampRelease` | 0…10 | 0.15 |
+
+(Ranges are the panel's knob travel; the file format accepts any value.)
 
 ### Playing
 
@@ -89,6 +100,10 @@ tables to translate. Source of truth: `Sources/NordMoog/MoogPatch.swift`.
 |---|---|---|---|
 | `glideSeconds` | 0…0.3 | 0.05 | portamento time, exponential; 0 = off |
 | `volume` | 0…1 | 0.8 | master level for the voice |
+| `voiceMode` | int | `0` | 0 MONO (one voice, last-note priority), 1 POLY (8 voices, chords), 2 UNISON (4 stacked voices) |
+| `unisonDetuneCents` | 0…50 | 12 | UNISON spread: outer voices sit ± this many cents off the note |
+| `vibratoDepthSemis` | 0…2 | 0.5 | mod-wheel vibrato depth at full wheel (0 = off) |
+| `vibratoHz` | 1…10 | 5.5 | vibrato LFO rate |
 
 ## Recipes (how the factory presets are put together)
 
@@ -106,6 +121,15 @@ new sounds:
   slow filter attack for the sweep, high keyTrack.
 - **Soft Flute** — low cutoff, no resonance, slow amp attack (40 ms), high
   sustain on the filter envelope.
+- **Poly Pad** — `voiceMode: 1`, slow amp attack (~0.5 s) and long release
+  (~1.2 s) on detuned saws; the pad recipe is *time*, not new parameters.
+- **Arp Pluck** — instant attack, quick filter snap (3 oct sweep, 140 ms
+  decay) dying to a low sustain, short amp decay, no glide; built to be
+  played with the channel's ARP section on.
+- **Jump Brass** — Van Halen's "Jump" (the OB-Xa): `voiceMode: 1`, detuned
+  saws with `osc2Semis: 12` for the piercing octave top, osc 3 low in the mix
+  for girth, and the brass "blat" from a fast filter-envelope snap
+  (+2.5 oct, 80 ms attack). Pair with channel reverb (~30% wet).
 
 Common idioms:
 
@@ -121,11 +145,14 @@ Common idioms:
 
 - Drop the file anywhere the catalog can reach it and import via the app's
   file picker; `.moog` is classified straight into the moog category
-  (`SoundClassifier`, `Sources/NordPianoCore/SoundCatalog.swift:192`).
+  (`SoundClassifier`, `Sources/NordPianoCore/SoundCatalog.swift:192`), with a
+  subcategory (BASS / LEAD / PAD / …) guessed from the name, falling back to
+  the patch's voice mode.
 - The MOOG panel in the app edits these exact knobs live, and
   **Save preset** writes a `.moog` file in this format — so the round trip
   hand-author → app → tweak → save is lossless.
-- Examples live in `presets/` (`Mini Lead.moog`, `Pulse Bass.moog`).
+- Examples live in `presets/` (`Mini Lead.moog`, `Pulse Bass.moog`,
+  `Arp Pluck.moog`).
 - Scenes (`PlayerModel.Scene`) can also carry patches inline under
   `moogPatches` keyed by sound file path, if you want a preset embedded in a
   scene rather than a standalone file.

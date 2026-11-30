@@ -3,9 +3,14 @@ import PackageDescription
 
 let package = Package(
     name: "nordpiano",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v13), .iOS(.v16)],
+    products: [
+        // Shared wire protocol for remote companion apps (iOS Xcode project in ios/).
+        .library(name: "NordRemoteKit", targets: ["NordRemoteKit"]),
+    ],
     targets: [
         .target(name: "NordPianoCore"),
+        .target(name: "NordRemoteKit"),
         .target(name: "NordMoog"),
         .target(name: "NordTonewheel"),
         .target(
@@ -18,7 +23,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "NordPianoApp",
-            dependencies: ["NordPianoCore", "NordPianoEngine"]
+            dependencies: ["NordPianoCore", "NordPianoEngine", "NordRemoteKit"]
         ),
         .testTarget(
             name: "NordPianoCoreTests",
@@ -31,6 +36,10 @@ let package = Package(
         .testTarget(
             name: "NordTonewheelTests",
             dependencies: ["NordTonewheel"]
+        ),
+        .testTarget(
+            name: "NordRemoteKitTests",
+            dependencies: ["NordRemoteKit"]
         ),
     ]
 )

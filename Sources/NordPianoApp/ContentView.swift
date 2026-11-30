@@ -29,8 +29,31 @@ struct ContentView: View {
         .overlay(isDropTarget ? NordColor.red.opacity(0.15).ignoresSafeArea() : nil)
         .overlay { if namePrompt != nil { namePromptOverlay } }
         .overlay { if !importCandidates.isEmpty { importReviewOverlay } }
+        .overlay { if let scene = model.keyCaptureScene { KeyCaptureOverlay(scene: scene) } }
+        .overlay { if model.isLoading { loadingOverlay } }
+        .animation(.easeInOut(duration: 0.15), value: model.isLoading)
         .onOpenURL { model.load(url: $0) }
+        .onChange(of: model.uiCommand) { command in
+            guard let command else { return }
+            model.uiCommand = nil
+            switch command {
+            case .saveScene:
+                // ⌘S: update the active scene if there is one, else save as new.
+                if let index = model.activeSceneIndex {
+                    model.updateScene(model.userScenes[index])
+                } else {
+                    saveScene()
+                }
+            case .togglePerformView:
+                // ⌘↩: jump to the scenes (perform) view, and back.
+                showCollections = false
+                openCollection = nil
+                showFiles = false
+                performMode.toggle()
+            }
+        }
         .onAppear {
+            if keyMonitor == nil { keyMonitor = installKeyboardShortcuts(model: model) }
             // Open a file passed on the command line (e.g. `open -a NordPiano file.npno`).
             if CommandLine.arguments.count > 1 {
                 model.load(url: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -61,6 +84,8 @@ struct ContentView: View {
     }
     /// Pending import review (non-empty = sheet is up).
     @State private var importCandidates: [ImportCandidate] = []
+    /// The installed global keyboard-shortcut monitor (kept to avoid doubles).
+    @State private var keyMonitor: Any?
 
     /// Import files into the categorized catalog: classify first, then confirm
     /// or fix each file's category in the review sheet before anything imports.
@@ -338,8 +363,29 @@ struct ContentView: View {
         prompt.action(name)
     }
 
-    private var header: some View {
-        HStack(spacing: 16) {
+    /// Full-screen loading state: dims everything and swallows all input, so a
+    /// slow sample read can't be mistaken for a missed click (and repeat clicks
+    /// don't queue up). Big type — visible with the MacBook at arm's length.
+    private var loadingOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.7)
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .scaleEffect(2.5)
+                    .tint(NordColor.red)
+                    .frame(height: 44)
+                Text("LOADING")
+                    .font(NordFont.font(28, weight: .bold))
+                    .tracking(6)
+                    .foregroundStyle(NordColor.text)
+            }
+        }
+        .transition(.asymmetric(insertion: .identity, removal: .opacity))
+    }
+
+    private var header: some View {        HStack(spacing: 16) {
             HStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 3)
                     .fill(NordColor.red)
@@ -500,6 +546,7 @@ struct ContentView: View {
                 Spacer()
                 collectionsToggle
                 performToggle
+                remoteToggle
                 keyboardToggle
                 devicesMenu
                 recordButton
@@ -551,7 +598,7 @@ struct ContentView: View {
                     EnginePanelView(category: .synth, title: "SYNTH",
                                     subcategories: SynthSubcategory.allCases.map { ($0.rawValue.uppercased(), $0.rawValue) })
                     EnginePanelView(category: .moog, title: "MOOG",
-                                    subcategories: [])
+                                    subcategories: SynthSubcategory.allCases.map { ($0.rawValue.uppercased(), $0.rawValue) })
                     EnginePanelView(category: .orchestral, title: "ORCHESTRAL",
                                     subcategories: OrchestralSubcategory.allCases.map { ($0.rawValue.uppercased(), $0.rawValue) })
                 }
@@ -712,7 +759,23 @@ struct ContentView: View {
 
     private func sceneTile(_ scene: PlayerModel.Scene, number: Int? = nil) -> some View {
         let isActive = model.activeSceneID == scene.id
+        // Shift held: the whole tile becomes a giant key label — glanceable
+        // from arm's length while playing. Keyless tiles stay as they are.
+        let bigKey = model.shiftHeld ? scene.key : nil
         return VStack(alignment: .leading, spacing: 6) {
+            if let key = bigKey {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text(key.label)
+                        .font(.system(size: 40, weight: .heavy, design: .monospaced))
+                        .minimumScaleFactor(0.3)
+                        .lineLimit(1)
+                        .foregroundStyle(isActive ? .white : NordColor.red)
+                    Spacer()
+                }
+                Spacer()
+            } else {
             HStack {
                 if let number {
                     Text(String(format: "%02d", number))
@@ -720,6 +783,15 @@ struct ContentView: View {
                         .foregroundStyle(isActive ? NordColor.red : NordColor.subtext)
                 }
                 Spacer()
+                if let key = scene.key {
+                    Text(key.label)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isActive ? .white : NordColor.red)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(isActive ? NordColor.red : NordColor.red.opacity(0.15),
+                                    in: RoundedRectangle(cornerRadius: 4))
+                }
                 if isActive {
                     Circle().fill(NordColor.red).frame(width: 8, height: 8)
                 }
@@ -733,6 +805,7 @@ struct ContentView: View {
             Text("\(scene.sounds.count) sound\(scene.sounds.count == 1 ? "" : "s")")
                 .font(NordFont.font(10, weight: .medium))
                 .foregroundStyle(NordColor.subtext)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
@@ -745,6 +818,10 @@ struct ContentView: View {
         .contextMenu {
             Button("Update with Current State") { model.updateScene(scene) }
             Button("Rename…") { renameScene(scene) }
+            Button(scene.key == nil ? "Assign Key…" : "Reassign Key…") { model.keyCaptureScene = scene }
+            if scene.key != nil {
+                Button("Clear Key") { model.assignKey(nil, to: scene) }
+            }
             Button("Delete") { model.deleteScene(scene) }
         }
     }
@@ -765,6 +842,23 @@ struct ContentView: View {
         .contentShape(Rectangle())
         .onTapGesture { saveScene() }
         .help("Save the current setup (sounds, mixer, FX) as a scene")
+    }
+
+    /// Advertise to remote companion apps (iPhone) so they can switch scenes.
+    private var remoteToggle: some View {
+        Toggle(isOn: Binding(
+            get: { model.remoteEnabled },
+            set: { model.remoteEnabled = $0 }
+        )) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+        }
+        .toggleStyle(PillToggleStyle(onColor: NordColor.red))
+        .help(model.remoteEnabled
+              ? "Remote control on — this Mac is discoverable by the iPhone app (right-click for diagnostics)"
+              : "Remote control off — enable to switch scenes from your iPhone")
+        .contextMenu {
+            Button("Export Diagnostics Report…") { Diagnostics.shared.exportReport() }
+        }
     }
 
     /// Show/hide the on-screen keyboard (hidden = view removed, nothing renders).

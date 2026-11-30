@@ -713,6 +713,18 @@ public final class PianoPlayer {
         return channels[id]?.moog?.patch
     }
 
+    /// Voices sounding on a moog layer right now (tests and meters).
+    public func moogSoundingVoices(id: UUID) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return channels[id]?.moog?.soundingVoices ?? 0
+    }
+
+    /// Voices with a held key on a moog layer (tests; no rendering needed).
+    public func moogHeldVoices(id: UUID) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return channels[id]?.moog?.heldVoices ?? 0
+    }
+
     /// Add a Nord Sample (`.nsmp3`/`.nsmp4`) to the layered mix; returns its index.
     /// Strokes decode lazily on the first note that references them.
     @discardableResult
@@ -908,7 +920,10 @@ public final class PianoPlayer {
         do {
             channel.eqLow = try makeEffect(kAudioUnitSubType_LowShelfFilter)
             channel.eqMid = try makeEffect(kAudioUnitSubType_ParametricEQ)
-            channel.eqHigh = try makeEffect(kAudioUnitSubType_HighShelfFilter)
+            // HIGH is a parametric band, not AUHighShelfFilter: Apple's high
+            // shelf can't go below 10 kHz, where pianos have no energy — a
+            // 4 kHz bell (the Nord treble region) is audible on every source.
+            channel.eqHigh = try makeEffect(kAudioUnitSubType_ParametricEQ)
             channel.filter = try makeEffect(kAudioUnitSubType_LowPassFilter)
             channel.comp = try makeEffect(kAudioUnitSubType_DynamicsProcessor)
             channel.drive = try makeEffect(kAudioUnitSubType_Distortion)
@@ -1090,20 +1105,21 @@ public final class PianoPlayer {
 
     private func applyChannelFX(_ channel: Channel) {
         let fx = channel.fx
-        // 3-band EQ: low shelf @200 Hz, mid parametric @1 kHz, high shelf @10 kHz
-        // (Apple's high-shelf cutoff bottoms out at 10 kHz).
+        // 3-band EQ (Nord-flavored corners): low shelf @100 Hz, mid bell
+        // @1 kHz, high bell @4 kHz (shelf-shaped Q — see attachChannel).
         let db = Float(12) // −1…1 → ±12 dB
-        setParam(channel.eqLow, kAULowShelfParam_CutoffFrequency, 200)
+        setParam(channel.eqLow, kAULowShelfParam_CutoffFrequency, 100)
         setParam(channel.eqLow, kAULowShelfParam_Gain, Float(fx.eqLow) * db)
         setBypass(channel.eqLow, fx.eqLow == 0)
-        // ParametricEQ/HighShelf constants aren't exported in Swift; parameter
-        // IDs from Apple's AudioUnit headers: EQ center=0, Q=1, gain=2; shelf cutoff=0, gain=1.
+        // ParametricEQ constants aren't exported in Swift; parameter IDs from
+        // Apple's AudioUnit headers: center=0, Q=1, gain=2.
         setParam(channel.eqMid, 0, 1_000) // center frequency
         setParam(channel.eqMid, 1, 1) // Q (unit minimum)
         setParam(channel.eqMid, 2, Float(fx.eqMid) * db) // gain
         setBypass(channel.eqMid, fx.eqMid == 0)
-        setParam(channel.eqHigh, 0, 10_000) // cutoff (unit minimum)
-        setParam(channel.eqHigh, 1, Float(fx.eqHigh) * db) // gain
+        setParam(channel.eqHigh, 0, 4_000) // center frequency
+        setParam(channel.eqHigh, 1, 0.5) // wide Q ≈ shelf
+        setParam(channel.eqHigh, 2, Float(fx.eqHigh) * db) // gain
         setBypass(channel.eqHigh, fx.eqHigh == 0)
         // Sample/piano layers filter in-render (resonant SVF per voice), so
         // their strip filter AU stays bypassed. SoundFont layers render inside
@@ -1438,6 +1454,26 @@ public final class PianoPlayer {
                 soundFontPlayed = true
                 continue
             }
+            if fx.arpOn {
+                // Arpeggiator (any non-SoundFont layer): the key joins the
+                // pattern; the arp clock plays it.
+                lock.lock()
+                let channel = channel(for: layer)
+                if fx.arpHold && channel.arpKeysDown.isEmpty {
+                    channel.arpHeld.removeAll() // HOLD: a fresh chord replaces the latched one
+                }
+                channel.arpKeysDown.insert(note)
+                channel.arpHeld.removeAll { $0.note == note }
+                channel.arpHeld.append((note, velocity))
+                if !channel.arpRunning {
+                    channel.arpRunning = true
+                    channel.arpSequencer = ArpSequencer()
+                    channel.arpNext = DispatchTime.now().uptimeNanoseconds // first step right away
+                }
+                lock.unlock()
+                ensureArpClock()
+                continue
+            }
             if case .organ = layer.source {
                 lock.lock()
                 let channel = channel(for: layer)
@@ -1458,25 +1494,6 @@ public final class PianoPlayer {
                 // note-off stays the physical one.
                 channel.moog?.noteOn(note: note + fx.octaveShift, velocity: velocity)
                 lock.unlock()
-                continue
-            }
-            if fx.arpOn {
-                // Arpeggiator: the key joins the pattern; the arp clock plays it.
-                lock.lock()
-                let channel = channel(for: layer)
-                if fx.arpHold && channel.arpKeysDown.isEmpty {
-                    channel.arpHeld.removeAll() // HOLD: a fresh chord replaces the latched one
-                }
-                channel.arpKeysDown.insert(note)
-                channel.arpHeld.removeAll { $0.note == note }
-                channel.arpHeld.append((note, velocity))
-                if !channel.arpRunning {
-                    channel.arpRunning = true
-                    channel.arpSequencer = ArpSequencer()
-                    channel.arpNext = DispatchTime.now().uptimeNanoseconds // first step right away
-                }
-                lock.unlock()
-                ensureArpClock()
                 continue
             }
             if fx.monoOn {
@@ -1511,7 +1528,8 @@ public final class PianoPlayer {
     }
 
     /// One clock tick: end gates that are due, then fire due steps.
-    private func arpTick() {
+    /// Internal (not private) so tests can drive the clock deterministically.
+    func arpTick() {
         let now = DispatchTime.now().uptimeNanoseconds
         var starts: [(layer: Layer, note: Int, velocity: Int, fx: LayerFX)] = []
         lock.lock()
@@ -1520,18 +1538,18 @@ public final class PianoPlayer {
             let fx = channel.fx
             guard fx.arpOn, !channel.arpHeld.isEmpty, !layer.muted else {
                 // Turned off, all keys up (no HOLD), or muted: stop cleanly.
-                releaseArpNotes(channel)
+                releaseArpNotes(channel, layer: layer)
                 channel.arpRunning = false
                 channel.arpHeld.removeAll()
                 channel.arpKeysDown.removeAll()
                 continue
             }
             if channel.arpGateOff != 0 && now >= channel.arpGateOff {
-                releaseArpNotes(channel)
+                releaseArpNotes(channel, layer: layer)
                 channel.arpGateOff = 0
             }
             guard now >= channel.arpNext else { continue }
-            releaseArpNotes(channel)
+            releaseArpNotes(channel, layer: layer)
             let interval = UInt64(1e9 / SynthCurves.arpStepsPerSecond(fx.arpRate))
             let notes = channel.arpSequencer.next(
                 held: channel.arpHeld,
@@ -1547,16 +1565,56 @@ public final class PianoPlayer {
             }
         }
         lock.unlock()
-        for s in starts { startVoices(s.layer, note: s.note, velocity: s.velocity, fx: s.fx) }
+        for s in starts { arpStart(s.layer, note: s.note, velocity: s.velocity, fx: s.fx) }
     }
 
-    /// Release the voices the current arp step started. Caller holds `lock`.
-    private func releaseArpNotes(_ channel: Channel) {
+    /// Start one arp step's note on its layer, per source type: synthesized
+    /// layers get a direct note-on, sample/piano layers go through the voice
+    /// builder like a played key.
+    private func arpStart(_ layer: Layer, note: Int, velocity: Int, fx: LayerFX) {
+        switch layer.source {
+        case .moog:
+            lock.lock()
+            let channel = channel(for: layer)
+            if channel.moog == nil { channel.moog = MoogSynth(sampleRate: outRate) }
+            channel.moogNotes.insert(note)
+            channel.moog?.noteOn(note: note + fx.octaveShift, velocity: velocity)
+            lock.unlock()
+        case .organ:
+            lock.lock()
+            let channel = channel(for: layer)
+            if channel.organ == nil {
+                channel.organ = TonewheelOrgan(patch: pendingOrganPatch[layer.id] ?? .standard, sampleRate: outRate)
+            }
+            channel.organNotes.insert(note)
+            channel.organ?.noteOn(note: note + fx.octaveShift, velocity: velocity)
+            lock.unlock()
+        default:
+            startVoices(layer, note: note, velocity: velocity, fx: fx)
+        }
+    }
+
+    /// Release the notes the current arp step started, per source type.
+    /// Caller holds `lock`.
+    private func releaseArpNotes(_ channel: Channel, layer: Layer) {
         guard !channel.arpSounding.isEmpty else { return }
         let notes = Set(channel.arpSounding)
-        for i in channel.voices.indices
-        where notes.contains(channel.voices[i].note) && !channel.voices[i].releasing && !channel.voices[i].oneShot {
-            channel.voices[i].releasing = true
+        switch layer.source {
+        case .moog:
+            for note in notes {
+                channel.moogNotes.remove(note)
+                channel.moog?.noteOff(note: note + channel.fx.octaveShift)
+            }
+        case .organ:
+            for note in notes {
+                channel.organNotes.remove(note)
+                channel.organ?.noteOff(note: note + channel.fx.octaveShift)
+            }
+        default:
+            for i in channel.voices.indices
+            where notes.contains(channel.voices[i].note) && !channel.voices[i].releasing && !channel.voices[i].oneShot {
+                channel.voices[i].releasing = true
+            }
         }
         channel.arpSounding.removeAll()
     }
@@ -1695,6 +1753,13 @@ public final class PianoPlayer {
                 sampler.stopNote(UInt8(clamping: note), onChannel: 0)
                 soundFontChanged = channel.soundingNotes.remove(note) != nil || soundFontChanged
             }
+            let fx = channel.fx
+            if fx.arpOn && channel.arpRunning {
+                // Arp notes end on the arp's own gate, not on key-up.
+                channel.arpKeysDown.remove(note)
+                if !fx.arpHold { channel.arpHeld.removeAll { $0.note == note } }
+                continue
+            }
             if channel.organ != nil {
                 if channel.organNotes.remove(note) != nil {
                     channel.organ?.noteOff(note: note + channel.fx.octaveShift)
@@ -1705,13 +1770,6 @@ public final class PianoPlayer {
                 if channel.moogNotes.remove(note) != nil {
                     channel.moog?.noteOff(note: note + channel.fx.octaveShift)
                 }
-                continue
-            }
-            let fx = channel.fx
-            if fx.arpOn && channel.arpRunning {
-                // Arp notes end on the arp's own gate, not on key-up.
-                channel.arpKeysDown.remove(note)
-                if !fx.arpHold { channel.arpHeld.removeAll { $0.note == note } }
                 continue
             }
             if fx.monoOn, let idx = channel.monoHeld.firstIndex(where: { $0.note == note }) {

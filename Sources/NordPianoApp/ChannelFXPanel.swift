@@ -55,6 +55,7 @@ struct ChannelFXPanel: View {
                 if isMoog {
                     HStack(alignment: .center, spacing: 14) { moogOscRow }
                     HStack(alignment: .center, spacing: 14) { moogFilterRow }
+                    HStack(alignment: .center, spacing: 14) { arpRow }
                 } else if isSynth {
                     HStack(alignment: .center, spacing: 14) { synthSections }
                     HStack(alignment: .center, spacing: 14) { modulationRow }
@@ -428,19 +429,19 @@ struct ChannelFXPanel: View {
         .effectDivider()
         section(label: "FILTER CONTOUR") {
             HStack(spacing: 10) {
-                moogKnob(\.filterAttack, caption: "A", range: 0...2) { SynthCurves.formatSeconds($0) }
-                moogKnob(\.filterDecay, caption: "D", range: 0...2) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.filterAttack, caption: "A", range: 0...10) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.filterDecay, caption: "D", range: 0...5) { SynthCurves.formatSeconds($0) }
                 moogKnob(\.filterSustain, caption: "S")
-                moogKnob(\.filterRelease, caption: "R", range: 0...2) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.filterRelease, caption: "R", range: 0...10) { SynthCurves.formatSeconds($0) }
             }
         }
         .effectDivider()
         section(label: "AMP CONTOUR") {
             HStack(spacing: 10) {
-                moogKnob(\.ampAttack, caption: "A", range: 0...2) { SynthCurves.formatSeconds($0) }
-                moogKnob(\.ampDecay, caption: "D", range: 0...2) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.ampAttack, caption: "A", range: 0...10) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.ampDecay, caption: "D", range: 0...5) { SynthCurves.formatSeconds($0) }
                 moogKnob(\.ampSustain, caption: "S")
-                moogKnob(\.ampRelease, caption: "R", range: 0...2) { SynthCurves.formatSeconds($0) }
+                moogKnob(\.ampRelease, caption: "R", range: 0...10) { SynthCurves.formatSeconds($0) }
             }
         }
         .effectDivider()

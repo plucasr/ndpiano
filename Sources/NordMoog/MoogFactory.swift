@@ -33,6 +33,10 @@ public enum MoogFactory {
         ("Poly Strings", polyStrings),
         ("Poly Stab", polyStab),
         ("Unison Lead", unisonLead),
+        // Arp bank
+        ("Arp Pluck", arpPluck),
+        // Classic covers
+        ("Jump Brass", jumpBrass),
     ]
 
     /// The classic: three detuned saws, a touch of glide, mid-open filter.
@@ -491,6 +495,63 @@ public enum MoogFactory {
         p.unisonDetuneCents = 14
         p.osc3Octave = 0
         p.osc3Level = 0.7
+        return p
+    }
+
+    // MARK: - Arp bank
+
+    /// Short, percussive pluck built for the arpeggiator: instant attack, a
+    /// quick filter snap that dies to almost nothing, no glide — turn the ARP
+    /// section on in the channel panel and hold a chord.
+    public static var arpPluck: MoogPatch {
+        var p = MoogPatch()
+        p.osc2DetuneCents = 5
+        p.osc3Level = 0.4
+        p.osc3DetuneCents = -5
+        p.cutoffHz = 700
+        p.resonance = 0.35
+        p.filterEnvOctaves = 3
+        p.filterAttack = 0.001
+        p.filterDecay = 0.14
+        p.filterSustain = 0.1
+        p.keyTrack = 0.6
+        p.ampAttack = 0.002
+        p.ampDecay = 0.22
+        p.ampSustain = 0.25
+        p.ampRelease = 0.08
+        p.glideSeconds = 0
+        return p
+    }
+
+    // MARK: - Classic covers
+
+    /// Van Halen "Jump" (1984) — the Oberheim OB-Xa synth-brass. Two recipes
+    /// converge (Syntorial's ear-match and MusicRadar's recreation): poly,
+    /// detuned saws with osc 2 an octave up for the piercing top, osc 3 low in
+    /// the mix for girth, LP24 with a fast envelope snap for the brass "blat",
+    /// near-instant amp attack, short release. Reverb lives on the channel
+    /// strip (~30% wet, medium room) — flip it on in the panel.
+    public static var jumpBrass: MoogPatch {
+        var p = MoogPatch()
+        p.voiceMode = .poly
+        p.osc1Level = 0.9
+        p.osc2Semis = 12
+        p.osc2Level = 0.55
+        p.osc2DetuneCents = 7
+        p.osc3Level = 0.3
+        p.osc3DetuneCents = -7
+        p.cutoffHz = 1500
+        p.resonance = 0.3
+        p.filterEnvOctaves = 2.5
+        p.filterAttack = 0.08
+        p.filterDecay = 0.4
+        p.filterSustain = 0.75
+        p.filterRelease = 0.2
+        p.keyTrack = 0.5
+        p.ampAttack = 0.01
+        p.ampSustain = 1
+        p.ampRelease = 0.2
+        p.glideSeconds = 0
         return p
     }
 }

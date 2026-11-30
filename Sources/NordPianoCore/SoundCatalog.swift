@@ -301,7 +301,9 @@ public struct SoundCatalog: Codable {
             : SoundClassifier.organSubcategory(name: name)?.rawValue
         case .synth: SoundClassifier.synthSubcategory(name: name)?.rawValue
         case .orchestral: SoundClassifier.orchestralSubcategory(name: name)?.rawValue
-        case .moog, .other: nil
+        // Moog presets share the synth vocabulary (bass/lead/pad/…).
+        case .moog: SoundClassifier.synthSubcategory(name: name)?.rawValue
+        case .other: nil
         }
         let resolvedSubcategory = subcategory ?? heuristic
         let size = (try? FileManager.default.attributesOfItem(atPath: source.path)[.size] as? Int64) ?? 0

@@ -28,6 +28,29 @@ final class PlayerModel: ObservableObject {
     @Published var masterVolume: Double = 1 { didSet { player?.setMasterVolume(Float(masterVolume)) } }
     @Published var boostDb: Double = 0 { didSet { player?.setMasterBoost(dB: Float(boostDb)) } }
     @Published var sounding: Set<Int> = []
+    /// True while sounds are being read into the engine — the UI shows a big
+    /// input-blocking overlay so a slow scene recall doesn't look like a
+    /// missed click. Set via `withLoading`, never directly.
+    @Published private(set) var isLoading = false
+
+    /// Run a (main-thread) sound-loading action with the loading overlay up:
+    /// the async hop lets the overlay render before the sample reads block
+    /// the run loop, so the user always sees it.
+    private func withLoading(_ work: @escaping () -> Void) {
+        guard !isLoading else { work(); return }
+        isLoading = true
+        // Start the (blocking) work ~2 frames after publishing isLoading, so
+        // the overlay is guaranteed on screen first: plain async hops can all
+        // drain within one run-loop iteration — before the display refreshes —
+        // and the overlay would never draw until the load finishes.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            let start = ContinuousClock.now
+            work()
+            let elapsed = ContinuousClock.now - start
+            Diagnostics.shared.log("main thread blocked \(String(format: "%.2f", Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18))s for sound loading")
+            self.isLoading = false
+        }
+    }
     /// Last parsed MIDI message ("Note On C4 (60) vel 87 ch 1") — footer readout.
     @Published var midiActivity = ""
     @Published var status = "Drop a .npno or .nsmp4 file anywhere, or Open…"
@@ -61,6 +84,21 @@ final class PlayerModel: ObservableObject {
     /// Show the on-screen keyboard; hidden removes the view entirely (no rendering at all).
     @Published var showKeyboard: Bool = UserDefaults.standard.object(forKey: "showKeyboard") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showKeyboard, forKey: "showKeyboard") }
+    }
+    /// Advertise to remote companion apps (iPhone) over TCP + Multipeer Connectivity.
+    @Published var remoteEnabled: Bool = UserDefaults.standard.bool(forKey: "remoteEnabled") {
+        didSet {
+            UserDefaults.standard.set(remoteEnabled, forKey: "remoteEnabled")
+            applyRemoteEnabled()
+        }
+    }
+    /// Remote link hub mirroring scene state to remotes (TCP + MC transports);
+    /// running while remoteEnabled. IUO: built at the end of init (needs a
+    /// fully-formed self).
+    private(set) var remoteHub: RemoteHub!
+
+    private func applyRemoteEnabled() {
+        if remoteEnabled { remoteHub.start() } else { remoteHub.stop() }
     }
 
     // FX
@@ -715,7 +753,9 @@ final class PlayerModel: ObservableObject {
             : SoundClassifier.organSubcategory(name: name)?.rawValue
         case .synth: SoundClassifier.synthSubcategory(name: name)?.rawValue
         case .orchestral: SoundClassifier.orchestralSubcategory(name: name)?.rawValue
-        case .moog, .other: nil
+        // Moog presets share the synth vocabulary (bass/lead/pad/…).
+        case .moog: SoundClassifier.synthSubcategory(name: name)?.rawValue
+        case .other: nil
         }
         return (name, category, subcategory)
     }
@@ -779,7 +819,16 @@ final class PlayerModel: ObservableObject {
         var moogPatches: [String: MoogPatch]? = nil
         /// Tonewheel organ patches by sound path (optional for older scenes).
         var organPatches: [String: OrganPatch]? = nil
+        /// Computer-keyboard shortcut recalling this scene (optional).
+        var key: KeyShortcut? = nil
         var fx = MasterFX()
+
+        /// A keyboard trigger for a scene: the hardware key code (layout
+        /// independent) plus a label for the tile badge ("A", "1", "F5").
+        struct KeyShortcut: Codable, Hashable {
+            var code: Int
+            var label: String
+        }
     }
 
     @Published var scenes: [Scene] = [] {
@@ -787,6 +836,17 @@ final class PlayerModel: ObservableObject {
     }
     /// The most recently recalled scene (highlighted on the perform page).
     @Published var activeSceneID: UUID?
+    /// Scene awaiting a key assignment (non-nil = the capture dialog is up).
+    @Published var keyCaptureScene: Scene?
+    /// Shift held: the perform/collection tiles flip to a giant key label —
+    /// a quick glance at which key recalls which scene while playing live.
+    @Published var shiftHeld = false
+
+    /// One-shot UI commands fired by global shortcuts (⌘S, ⌘↵), consumed and
+    /// cleared by ContentView — the actions live in view state (prompts,
+    /// page toggles), not in the model.
+    enum UICommand { case saveScene, togglePerformView }
+    @Published var uiCommand: UICommand?
 
     /// Snapshot of the current selection, mixer and master FX.
     private func captureScene(name: String) -> Scene {
@@ -824,8 +884,31 @@ final class PlayerModel: ObservableObject {
         guard let i = scenes.firstIndex(where: { $0.id == scene.id }) else { return }
         var updated = captureScene(name: scene.name)
         updated.id = scene.id
+        updated.key = scene.key
         scenes[i] = updated
         status = "Scene “\(scene.name)” updated"
+    }
+
+    /// Assign (or clear, nil) a scene's keyboard shortcut. A key already bound
+    /// to another scene is stolen — one key recalls exactly one scene.
+    func assignKey(_ key: Scene.KeyShortcut?, to scene: Scene) {
+        if let key {
+            for i in scenes.indices where scenes[i].key == key && scenes[i].id != scene.id {
+                scenes[i].key = nil
+            }
+        }
+        guard let i = scenes.firstIndex(where: { $0.id == scene.id }) else { return }
+        scenes[i].key = key
+        status = key.map { "Scene “\(scene.name)” recalls on \($0.label)" }
+            ?? "Key shortcut cleared for “\(scene.name)”"
+    }
+
+    /// Recall the scene bound to a hardware key code. False = nothing bound.
+    @discardableResult
+    func applyScene(withKeyCode code: Int) -> Bool {
+        guard let scene = scenes.first(where: { $0.key?.code == code }) else { return false }
+        applyScene(scene)
+        return true
     }
 
     func renameScene(_ scene: Scene, to name: String) {
@@ -835,7 +918,12 @@ final class PlayerModel: ObservableObject {
 
     /// Recall a scene: restore its layers, mixer state and master FX. Sound files
     /// that no longer exist are skipped (and reported) rather than failing.
+    /// Wrapped in the loading overlay — sample reads take a moment.
     func applyScene(_ scene: Scene) {
+        withLoading { self.performApplyScene(scene) }
+    }
+
+    private func performApplyScene(_ scene: Scene) {
         var entries: [PianoEntry] = []
         var missing = 0
         for (i, storedPath) in scene.sounds.enumerated() {
@@ -973,6 +1061,8 @@ final class PlayerModel: ObservableObject {
             scenes = saved
         }
         rescan()
+        remoteHub = RemoteHub(model: self)
+        if remoteEnabled { remoteHub.start() }
     }
 
     private func persistLayerFX() {
@@ -992,6 +1082,7 @@ final class PlayerModel: ObservableObject {
             offered = Set(MoogFactory.presets.prefix(7).map(\.name))
         }
         defaults.set(true, forKey: "moogSeeded")
+        backfillMoogSubcategories()
         let pending = MoogFactory.presets.filter { !offered.contains($0.name) }
         guard !pending.isEmpty else { return }
         let dir = SoundCatalog.defaultLibraryRoot.appendingPathComponent("Moog", isDirectory: true)
@@ -1001,14 +1092,61 @@ final class PlayerModel: ObservableObject {
             offered.insert(name)
             let url = dir.appendingPathComponent("\(name).moog")
             guard !catalog.entries.contains(where: { $0.path == url.path }),
-                  let data = try? MoogPreset(name: name, patch: patch).encode(),
+                  let data = try? encodeMoogSeed(name: name, patch: patch),
                   let _ = try? data.write(to: url) else { continue }
             catalog.entries.append(CatalogEntry(name: name, version: "", category: .moog,
-                                                subcategory: nil, path: url.path,
+                                                subcategory: Self.moogSubcategory(name: name, patch: patch),
+                                                path: url.path,
                                                 sizeBytes: Int64(data.count)))
         }
         defaults.set(Array(offered).sorted(), forKey: "moogSeededNames")
         try? catalog.save()
+    }
+
+    /// Factory moog presets that ship with a channel-FX state baked into the
+    /// seeded file — adopted on first load, like .synth configurations.
+    /// Arp Pluck arrives with its arpeggiator switched on.
+    private static let moogSeededFX: [String: PianoPlayer.LayerFX] = {
+        var pluck = PianoPlayer.LayerFX()
+        pluck.arpOn = true
+        pluck.arpOctaves = 2
+        return ["Arp Pluck": pluck]
+    }()
+
+    /// The seeded .moog file: the preset JSON, plus the optional embedded
+    /// "fx" block for presets listed in `moogSeededFX`.
+    private func encodeMoogSeed(name: String, patch: MoogPatch) throws -> Data {
+        let data = try MoogPreset(name: name, patch: patch).encode()
+        guard let fx = Self.moogSeededFX[name],
+              var obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let fxObj = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(fx)) else { return data }
+        obj["fx"] = fxObj
+        return try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// Subcategory for a moog preset: the name heuristic first ("Poly Pad" →
+    /// pad); names the heuristic can't place fall back to the voice mode
+    /// (poly patch → PAD, mono/unison → LEAD).
+    static func moogSubcategory(name: String, patch: MoogPatch) -> String {
+        if let byName = SoundClassifier.synthSubcategory(name: name)?.rawValue { return byName }
+        return patch.voiceMode == .poly ? SynthSubcategory.pad.rawValue : SynthSubcategory.lead.rawValue
+    }
+
+    /// One-time fill for moog entries seeded before subcategories existed:
+    /// only entries with NO subcategory are touched, never a user's pick.
+    private func backfillMoogSubcategories() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "moogSubcatFilled") else { return }
+        defaults.set(true, forKey: "moogSubcatFilled")
+        var changed = false
+        for i in catalog.entries.indices
+        where catalog.entries[i].category == .moog && catalog.entries[i].subcategory == nil {
+            let url = URL(fileURLWithPath: catalog.entries[i].path)
+            let patch = (try? MoogPreset.decode(from: Data(contentsOf: url)))?.patch ?? MoogPatch()
+            catalog.entries[i].subcategory = Self.moogSubcategory(name: catalog.entries[i].name, patch: patch)
+            changed = true
+        }
+        if changed { try? catalog.save() }
     }
 
     /// First launch with the tonewheel engine: write the OrganFactory bank as
@@ -1291,30 +1429,34 @@ final class PlayerModel: ObservableObject {
     /// Toggle a sound in the mix: if a channel already holds it, remove that
     /// channel; otherwise append a new channel at the end.
     func select(_ entry: PianoEntry) {
-        if let i = channels.firstIndex(where: { $0.entry == entry }) {
-            removeChannel(channels[i])
-        } else {
-            channels.append(ChannelState(id: UUID(), entry: entry))
-            syncLayers()
+        withLoading {
+            if let i = self.channels.firstIndex(where: { $0.entry == entry }) {
+                self.removeChannel(self.channels[i])
+            } else {
+                self.channels.append(ChannelState(id: UUID(), entry: entry))
+                self.syncLayers()
+            }
+            self.activeSceneID = nil // hand-picked layers no longer match any recalled scene
         }
-        activeSceneID = nil // hand-picked layers no longer match any recalled scene
     }
 
     /// Assign a sound to the selected channel (replacing its current sound), or
     /// append it as a new channel when nothing is selected.
     func assignToChannel(_ entry: PianoEntry) {
-        if let id = selectedChannelID, let i = channels.firstIndex(where: { $0.id == id }) {
-            if channels[i].entry == entry { return }
-            channels[i].entry = entry
-            // Same slot, new sound: the engine layer must be rebuilt.
-            player?.removeLayer(id: id)
-        } else {
-            let channel = ChannelState(id: UUID(), entry: entry)
-            channels.append(channel)
-            selectedChannelID = channel.id
+        withLoading {
+            if let id = self.selectedChannelID, let i = self.channels.firstIndex(where: { $0.id == id }) {
+                if self.channels[i].entry == entry { return }
+                self.channels[i].entry = entry
+                // Same slot, new sound: the engine layer must be rebuilt.
+                self.player?.removeLayer(id: id)
+            } else {
+                let channel = ChannelState(id: UUID(), entry: entry)
+                self.channels.append(channel)
+                self.selectedChannelID = channel.id
+            }
+            self.activeSceneID = nil
+            self.syncLayers()
         }
-        activeSceneID = nil
-        syncLayers()
     }
 
     func removeChannel(_ channel: ChannelState) {
@@ -1337,12 +1479,14 @@ final class PlayerModel: ObservableObject {
     /// Put a sound file into a channel (empty or not), rebuilding the layer.
     /// Used by the create dialog with freshly written scratch sounds.
     func assign(_ entry: PianoEntry, to channel: ChannelState) {
-        guard let i = channels.firstIndex(where: { $0.id == channel.id }),
-              channels[i].entry != entry else { return }
-        channels[i].entry = entry
-        player?.removeLayer(id: channel.id)
-        activeSceneID = nil
-        syncLayers()
+        withLoading {
+            guard let i = self.channels.firstIndex(where: { $0.id == channel.id }),
+                  self.channels[i].entry != entry else { return }
+            self.channels[i].entry = entry
+            self.player?.removeLayer(id: channel.id)
+            self.activeSceneID = nil
+            self.syncLayers()
+        }
     }
 
     /// Whether a channel's sound is scene-local (scratch) rather than in the
@@ -1411,13 +1555,34 @@ final class PlayerModel: ObservableObject {
     func stepChannelSound(_ channel: ChannelState, delta: Int) {
         guard let (list, index) = browseContext(for: channel) else { return }
         let next = (index + delta + list.count) % list.count
-        replaceSound(of: channel, with: pianoEntry(for: list[next]))
+        withLoading { self.replaceSound(of: channel, with: self.pianoEntry(for: list[next])) }
     }
 
     func setGain(_ gain: Float, for channel: ChannelState) {
         guard let entry = channel.entry else { return }
         gains[entry.url] = gain
         player?.setLayerGain(gain, id: channel.id)
+    }
+
+    /// Arrow-key channel control: ←/→ moves the selected strip (skipping
+    /// channels without a sound — there's nothing to ride), wrapping around.
+    func stepChannelSelection(_ delta: Int) {
+        let loaded = channels.filter { $0.entry != nil }
+        guard !loaded.isEmpty else { return }
+        let current = loaded.firstIndex(where: { $0.id == selectedChannelID })
+            ?? (delta > 0 ? -1 : 0)
+        let next = (current + delta + loaded.count) % loaded.count
+        selectedChannelID = loaded[next].id
+    }
+
+    /// ↑/↓ rides the selected channel's volume fader (same 0…1.5 range).
+    func nudgeSelectedChannelGain(_ delta: Float) {
+        guard let id = selectedChannelID,
+              let channel = channels.first(where: { $0.id == id }),
+              let entry = channel.entry else { return }
+        let gain = min(1.5, max(0, (gains[entry.url] ?? defaultGain(for: entry.url)) + delta))
+        setGain(gain, for: channel)
+        status = "\(entry.name) — \(Int((gain / 1.5) * 100))%"
     }
 
     /// Channel gain when the user hasn't set one: moog voices run hotter than
@@ -1432,6 +1597,15 @@ final class PlayerModel: ObservableObject {
         let isMuted = !muted.contains(url)
         if isMuted { muted.insert(url) } else { muted.remove(url) }
         player?.setLayerMuted(isMuted, id: channel.id)
+    }
+
+    /// ⌘M: mute/unmute the selected channel (the keyboard-driven one).
+    func toggleMuteOfSelectedChannel() {
+        guard let id = selectedChannelID,
+              let channel = channels.first(where: { $0.id == id }),
+              let entry = channel.entry else { return }
+        toggleMute(channel)
+        status = "\(entry.name) — \(muted.contains(entry.url) ? "muted" : "unmuted")"
     }
 
     private func syncLayers() {
@@ -1481,6 +1655,8 @@ final class PlayerModel: ObservableObject {
     /// Add a file to the player, picking the decoder by extension (piano vs sample
     /// vs SFZ vs SoundFont). The layer id is the channel slot; the url picks the
     /// decoder — SFZ needs it to resolve its sample paths, SF2 loads by URL.
+    private struct MoogFileFX: Codable { var fx: PianoPlayer.LayerFX? }
+
     private func addToPlayer(_ player: PianoPlayer, bytes: [UInt8], url: URL, id: UUID, gain: Float) throws {
         switch url.pathExtension.lowercased() {
         case "npno": try player.addLayer(bytes: bytes, id: id, gain: gain)
@@ -1489,6 +1665,13 @@ final class PlayerModel: ObservableObject {
         case "moog":
             let preset = try MoogPreset.decode(from: Data(bytes))
             player.addMoogLayer(id: id, gain: gain, patch: preset.patch)
+            // Optional embedded "fx" block (same LayerFX JSON as .synth):
+            // adopted like a synth configuration's FX when the sound has no
+            // saved panel state yet — this is how arpeggiator presets work.
+            if layerFX[url] == nil,
+               let fx = try? JSONDecoder().decode(MoogFileFX.self, from: Data(bytes)).fx {
+                layerFX[url] = fx
+            }
         case "organ":
             let preset = try OrganPreset.decode(from: Data(bytes))
             player.addOrganLayer(id: id, gain: gain, patch: organPatches[url] ?? preset.patch)
@@ -1596,6 +1779,10 @@ final class PlayerModel: ObservableObject {
 
     /// Replace all channels with a single sound (drop / Open…).
     func load(url: URL) {
+        withLoading { self.performLoad(url: url) }
+    }
+
+    private func performLoad(url: URL) {
         if isBundle(url) {
             importBundle(url: url)
             return

@@ -1,0 +1,24 @@
+{
+  "name": "Jump Brass",
+  "version": 1,
+  "patch": {
+    "ampAttack": 0.01,
+    "ampRelease": 0.2,
+    "cutoffHz": 1500,
+    "filterAttack": 0.08,
+    "filterDecay": 0.4,
+    "filterEnvOctaves": 2.5,
+    "filterRelease": 0.2,
+    "filterSustain": 0.75,
+    "glideSeconds": 0,
+    "keyTrack": 0.5,
+    "osc1Level": 0.9,
+    "osc2DetuneCents": 7,
+    "osc2Level": 0.55,
+    "osc2Semis": 12,
+    "osc3DetuneCents": -7,
+    "osc3Level": 0.3,
+    "resonance": 0.3,
+    "voiceMode": 1
+  }
+}

@@ -110,6 +110,9 @@ public final class MoogVoice {
     public var outputGain: Double = 1
     /// True once the amp contour has finished after the last note-off.
     public var isSilent: Bool { held.isEmpty && ampEnv.stage == .idle }
+    /// True while a key is held (gate on) — observable without rendering,
+    /// unlike `isSilent`, whose envelope only advances in `render`.
+    public var gateIsOn: Bool { !held.isEmpty }
 
     public init(patch: MoogPatch = .lead, sampleRate: Double = 48_000) {
         self.patch = patch

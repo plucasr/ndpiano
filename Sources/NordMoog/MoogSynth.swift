@@ -67,6 +67,8 @@ public final class MoogSynth {
     public var isSilent: Bool { voices.allSatisfy(\.isSilent) }
     /// Voices currently sounding (held or releasing) — for tests and meters.
     public var soundingVoices: Int { voices.filter { !$0.isSilent }.count }
+    /// Voices with a key held (gate on) — for tests; observable without rendering.
+    public var heldVoices: Int { voices.filter(\.gateIsOn).count }
     /// Live pitch of the first voice (tests/UI; the mono voice in MONO).
     public var pitchHz: Double { voices[0].pitchHz }
 
