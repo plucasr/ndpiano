@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Kalla connects to the Kalla app on your Mac over the local network to switch scenes.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nordpiano._tcp</string>
+		<string>_kalla-tcp._tcp</string>
+	</array>
+</dict>
+</plist>
